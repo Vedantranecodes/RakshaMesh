@@ -11,9 +11,16 @@ export type ScreenId =
 export type Severity = 'low' | 'moderate' | 'high' | 'critical';
 export type RiskTier = 'low' | 'moderate' | 'high' | 'critical';
 export type IncidentStatus = 'triage' | 'investigating' | 'contained' | 'resolved';
-export type SyncState = 'synced' | 'queued' | 'syncing';
+export type SyncState = 'synced' | 'pending' | 'syncing' | 'failed';
 export type PlaybookStageId = 'evidence' | 'isolate' | 'notify' | 'report';
 export type TlpLevel = 'TLP:AMBER' | 'TLP:GREEN' | 'TLP:CLEAR';
+
+export interface ToastMessage {
+  id: string;
+  kind: 'success' | 'error' | 'warning' | 'info';
+  title: string;
+  description?: string;
+}
 
 export interface Organisation {
   id: OrgId;
@@ -69,8 +76,8 @@ export interface RedactedFieldRecord {
   field: string;
   label: string;
   reason: string;
-  originalValue: string; // Strictly visible only to originator org perspective (synthetic demo data)
-  redactedValue: string; // Visible in shared capsule across B, C, and CC
+  originalValue: string; // Synthetic demo data only; UI reveals solely under originator perspective
+  redactedValue: string; // Shared across B, C, and Coordination Centre
 }
 
 export interface SignatureMetadata {
@@ -132,9 +139,9 @@ export interface IncidentCapsule {
   tlp: TlpLevel;
   componentId: string;
   originOrgId: SupplierId;
-  reporterAlias: string; // Used when sharing redacted capsule
-  affectedAssetAlias: string; // Redacted asset label
-  affectedAssetInternal: string; // Originator-only synthetic internal tag
+  reporterAlias: string;
+  affectedAssetAlias: string;
+  affectedAssetInternal: string;
   detectedAt: string;
   updatedAt: string;
   syncState: SyncState;
@@ -160,8 +167,11 @@ export interface SyncQueueItem {
   label: string;
   originOrgId: OrgId;
   createdAt: string;
+  lastAttemptAt?: string;
   payloadHash: string;
   retries: number;
+  status: 'pending' | 'syncing' | 'failed';
+  errorMessage?: string;
 }
 
 export interface ActivityItem {
@@ -174,13 +184,16 @@ export interface ActivityItem {
   componentId?: string;
 }
 
+/**
+ * Only public key metadata is stored in React state / localStorage.
+ * Private ECDSA signing keys stay non-extractable in memory for the session.
+ */
 export interface SupplierKeyRecord {
   orgId: SupplierId;
   keyId: string;
   algorithm: string;
   mode: 'webcrypto-ecdsa-p256' | 'deterministic-fallback';
   publicKeyJwk?: JsonWebKey;
-  privateKeyJwk?: JsonWebKey;
 }
 
 export interface RakshaMeshState {
@@ -191,6 +204,7 @@ export interface RakshaMeshState {
   selectedComponentId: string;
   isOffline: boolean;
   isSyncing: boolean;
+  simulateSyncFailure: boolean;
   lastSyncedAt: string;
   incidents: IncidentCapsule[];
   components: ComponentPassport[];

@@ -1,4 +1,4 @@
-import type { SignatureMetadata, SupplierId, SupplierKeyRecord, IncidentCapsule } from '../types/domain';
+import type { IncidentCapsule, SignatureMetadata, SupplierId, SupplierKeyRecord } from '../types/domain';
 
 function toHex(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -121,6 +121,11 @@ const KEY_IDS: Record<SupplierId, string> = {
   'sup-c': 'KEY-SDW-P256-2026-C2',
 };
 
+export interface GeneratedSupplierKey {
+  record: SupplierKeyRecord;
+  privateKey?: CryptoKey;
+}
+
 export function createPlaceholderKeys(): Record<SupplierId, SupplierKeyRecord> {
   return {
     'sup-a': {
@@ -144,54 +149,61 @@ export function createPlaceholderKeys(): Record<SupplierId, SupplierKeyRecord> {
   };
 }
 
-export async function generateSupplierKey(orgId: SupplierId): Promise<SupplierKeyRecord> {
+/**
+ * Generates an ECDSA P-256 keypair where the private key is non-extractable
+ * (`extractable: false`) and kept strictly in memory — never written to localStorage.
+ * Only the public JWK is returned in `record` for capsule verification across reloads.
+ */
+export async function generateSupplierKey(orgId: SupplierId): Promise<GeneratedSupplierKey> {
   const keyId = KEY_IDS[orgId];
   if (hasWebCrypto()) {
     try {
       const pair = await window.crypto.subtle.generateKey(
         { name: 'ECDSA', namedCurve: 'P-256' },
-        true,
+        false,
         ['sign', 'verify'],
       );
       const publicKeyJwk = await window.crypto.subtle.exportKey('jwk', pair.publicKey);
-      const privateKeyJwk = await window.crypto.subtle.exportKey('jwk', pair.privateKey);
       return {
-        orgId,
-        keyId,
-        algorithm: 'ECDSA P-256 / SHA-256',
-        mode: 'webcrypto-ecdsa-p256',
-        publicKeyJwk,
-        privateKeyJwk,
+        record: {
+          orgId,
+          keyId,
+          algorithm: 'ECDSA P-256 / SHA-256',
+          mode: 'webcrypto-ecdsa-p256',
+          publicKeyJwk,
+        },
+        privateKey: pair.privateKey,
       };
     } catch {
       // Fallback below
     }
   }
   return {
-    orgId,
-    keyId,
-    algorithm: 'SHA-256 Seal (Demo Fallback)',
-    mode: 'deterministic-fallback',
+    record: {
+      orgId,
+      keyId,
+      algorithm: 'SHA-256 Seal (Demo Fallback)',
+      mode: 'deterministic-fallback',
+    },
   };
 }
 
 export async function signCanonicalPayload(
   payload: string,
   keyRecord: SupplierKeyRecord,
+  privateKey: CryptoKey | undefined,
   signerDisplayName: string,
   signedAt = new Date().toISOString(),
 ): Promise<SignatureMetadata> {
   const payloadDigest = await sha256Hex(payload);
 
-  if (hasWebCrypto() && keyRecord.mode === 'webcrypto-ecdsa-p256' && keyRecord.privateKeyJwk && keyRecord.publicKeyJwk) {
+  if (
+    hasWebCrypto() &&
+    keyRecord.mode === 'webcrypto-ecdsa-p256' &&
+    privateKey &&
+    keyRecord.publicKeyJwk
+  ) {
     try {
-      const privateKey = await window.crypto.subtle.importKey(
-        'jwk',
-        keyRecord.privateKeyJwk,
-        { name: 'ECDSA', namedCurve: 'P-256' },
-        false,
-        ['sign'],
-      );
       const sigBuffer = await window.crypto.subtle.sign(
         { name: 'ECDSA', hash: { name: 'SHA-256' } },
         privateKey,
@@ -262,9 +274,10 @@ export async function verifyCapsuleSignature(
         digestMatches,
         recomputedDigest,
         checkedAt,
-        reason: ok && digestMatches
-          ? 'ECDSA P-256 signature and SHA-256 payload digest match the signer public key.'
-          : 'Integrity check failed: payload digest or signature no longer matches the signed capsule.',
+        reason:
+          ok && digestMatches
+            ? 'ECDSA P-256 signature and SHA-256 payload digest match the signer public key.'
+            : 'Integrity check failed: payload digest or signature no longer matches the signed capsule.',
       };
     } catch {
       return {
@@ -290,27 +303,55 @@ export async function verifyCapsuleSignature(
   };
 }
 
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /**
- * Scrubs sensitive internal identifiers (IPs, emails, badge IDs, internal bay tags)
- * from free-text summaries before sharing outside the originating supplier.
+ * Scrubs sensitive internal identifiers (IPv4/IPv6, emails, phone numbers,
+ * bearer/token values, internal FQDNs, file paths, badge IDs, facility tags,
+ * plus exact local secrets passed in) before sharing outside the originator.
  */
-export function redactFreeText(text: string): { sanitized: string; replacements: number } {
+export function redactFreeText(
+  text: string,
+  extraSecrets: Array<{ value: string; token: string }> = [],
+): { sanitized: string; replacements: number; matchedTypes: string[] } {
   let replacements = 0;
   let sanitized = text;
+  const matched = new Set<string>();
+
+  for (const item of extraSecrets) {
+    const val = item.value.trim();
+    if (val.length < 3) continue;
+    const regex = new RegExp(escapeRegExp(val), 'gi');
+    sanitized = sanitized.replace(regex, () => {
+      replacements += 1;
+      matched.add(item.token);
+      return item.token;
+    });
+  }
 
   const patterns: Array<{ regex: RegExp; token: string }> = [
-    { regex: /\b(?:\d{1,3}\.){3}\d{1,3}\b/g, token: '[REDACTED-IP]' },
+    { regex: /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, token: '[REDACTED-TOKEN]' },
+    { regex: /\b(?:token|api[_-]?key|secret|password)\s*[:=]\s*[^\s,;]+/gi, token: '[REDACTED-SECRET]' },
+    { regex: /\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b/g, token: '[REDACTED-IP]' },
+    { regex: /\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b/gi, token: '[REDACTED-IP]' },
+    { regex: /\b(?:[0-9a-f]{1,4}:)+:(?:[0-9a-f]{1,4}:)*[0-9a-f]{1,4}\b|\b(?:[0-9a-f]{1,4}:){1,6}:\b/gi, token: '[REDACTED-IP]' },
     { regex: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, token: '[REDACTED-EMAIL]' },
-    { regex: /\b(?:BADGE|EMP|ID)-[A-Z0-9-]+\b/gi, token: '[REDACTED-OPERATOR]' },
-    { regex: /\b(?:BAY|HANGAR|RACK|LAB)-[A-Z0-9-]+\b/gi, token: '[REDACTED-FACILITY]' },
+    { regex: /\b(?:[A-Za-z0-9-]+\.)+(?:internal|local|lan|corp|intranet)\b/gi, token: '[REDACTED-HOST]' },
+    { regex: /\b(?:BADGE|EMP|STAFF|ID)-[A-Z0-9-]+\b/gi, token: '[REDACTED-OPERATOR]' },
+    { regex: /\b(?:BAY|HANGAR|RACK|LAB|BUNKER|SITE)-[A-Z0-9-]+\b/gi, token: '[REDACTED-FACILITY]' },
+    { regex: /\b(?:[A-Za-z]:\\Users\\[^\s,;]+|\/(?:home|Users)\/[^\s,;]+)/g, token: '[REDACTED-PATH]' },
+    { regex: /\+\d{1,3}[-\s]?\d{6,12}\b|\b(?:\(\d{2,4}\)[-\s]?)?\d{3,5}[-\s]\d{4,6}\b/g, token: '[REDACTED-PHONE]' },
   ];
 
   for (const { regex, token } of patterns) {
     sanitized = sanitized.replace(regex, () => {
       replacements += 1;
+      matched.add(token);
       return token;
     });
   }
 
-  return { sanitized, replacements };
+  return { sanitized, replacements, matchedTypes: Array.from(matched) };
 }

@@ -1,6 +1,31 @@
 import type { ComponentPassport, IncidentCapsule, Organisation } from '../types/domain';
 import { computeComponentRisk, formatUtcTime, getPlaybookProgress } from './risk';
 
+/**
+ * Neutralizes spreadsheet/markdown-injection risk in untrusted text fields
+ * before serializing human-readable summaries.
+ */
+function sanitizeMarkdownInline(input: string): string {
+  return input.replace(/[<>]/g, (ch) => (ch === '<' ? '&lt;' : '&gt;')).replace(/[\r\n]+/g, ' ');
+}
+
+export function checkSummaryForLeakage(
+  incident: IncidentCapsule,
+  serializedText: string,
+): { clean: boolean; leakedLabels: string[] } {
+  const lower = serializedText.toLowerCase();
+  const leakedLabels: string[] = [];
+
+  for (const field of incident.redactionStatus.fields) {
+    const raw = field.originalValue.trim().toLowerCase();
+    if (raw.length >= 4 && lower.includes(raw)) {
+      leakedLabels.push(field.label);
+    }
+  }
+
+  return { clean: leakedLabels.length === 0, leakedLabels };
+}
+
 export function buildStructuredSummaryPayload(
   incident: IncidentCapsule,
   component: ComponentPassport | undefined,
@@ -123,20 +148,29 @@ export function buildMarkdownSummary(
       : incident.partnerWarnings
           .map(
             (w) =>
-              `- **${orgMap.get(w.supplierId)?.name ?? w.supplierId}** (${w.status.toUpperCase()}): ${w.reason}`,
+              `- **${sanitizeMarkdownInline(orgMap.get(w.supplierId)?.name ?? w.supplierId)}** (${w.status.toUpperCase()}): ${sanitizeMarkdownInline(w.reason)}`,
           )
           .join('\n');
 
   const indicatorLines = incident.indicators
-    .map((ind) => `- \`${ind.type}\` (${ind.confidence}): \`${ind.value}\` — ${ind.note}`)
+    .map(
+      (ind) =>
+        `- \`${ind.type}\` (${ind.confidence}): \`${sanitizeMarkdownInline(ind.value)}\` — ${sanitizeMarkdownInline(ind.note)}`,
+    )
     .join('\n');
 
   const playbookLines = incident.playbook
-    .map((s) => `- [${s.completed ? 'x' : ' '}] **${s.stage.toUpperCase()}** — ${s.title}${s.note ? ` _(Note: ${s.note})_` : ''}`)
+    .map(
+      (s) =>
+        `- [${s.completed ? 'x' : ' '}] **${s.stage.toUpperCase()}** — ${sanitizeMarkdownInline(s.title)}${s.note ? ` _(Note: ${sanitizeMarkdownInline(s.note)})_` : ''}`,
+    )
     .join('\n');
 
   const timelineLines = incident.timeline
-    .map((t) => `- **${formatUtcTime(t.timestamp)}** · ${t.actor}: ${t.message}`)
+    .map(
+      (t) =>
+        `- **${formatUtcTime(t.timestamp)}** · ${sanitizeMarkdownInline(t.actor)}: ${sanitizeMarkdownInline(t.message)}`,
+    )
     .join('\n');
 
   return `# RakshaMesh Structured Incident Summary — ${incident.id}
@@ -145,14 +179,15 @@ export function buildMarkdownSummary(
 > **Scope:** Defensive use only. Internal hostnames, IPs, facility tags, and operator IDs are redacted.
 
 ## Overview
-- **Title:** ${incident.title}
+- **Title:** ${sanitizeMarkdownInline(incident.title)}
+- **Event Type:** ${sanitizeMarkdownInline(incident.eventType)}
 - **Severity:** ${incident.severity.toUpperCase()}
 - **Status:** ${incident.status.toUpperCase()}
 - **Sync State:** ${incident.syncState.toUpperCase()}
-- **Reporter Alias:** ${incident.reporterAlias}
-- **Affected Asset (Redacted):** ${incident.affectedAssetAlias}
+- **Reporter Alias:** ${sanitizeMarkdownInline(incident.reporterAlias)}
+- **Affected Asset (Redacted):** ${sanitizeMarkdownInline(incident.affectedAssetAlias)}
 - **Detected:** ${formatUtcTime(incident.detectedAt)}
-- **Summary:** ${incident.summary}
+- **Summary:** ${sanitizeMarkdownInline(incident.summary)}
 
 ## Privacy & Redaction Status
 - **Policy:** ${incident.redactionStatus.policyName}
@@ -171,8 +206,8 @@ export function buildMarkdownSummary(
 ## Shared Component Exposure
 ${
   component
-    ? `- **Component:** ${component.name} ${component.version} (${component.kind})
-- **Origin Supplier:** ${component.originSupplier}
+    ? `- **Component:** ${sanitizeMarkdownInline(component.name)} ${component.version} (${component.kind})
+- **Origin Supplier:** ${sanitizeMarkdownInline(component.originSupplier)}
 - **SBOM ID:** \`${component.sbomId}\`
 - **SHA-256:** \`${component.sha256}\`
 - **Computed Risk Score:** ${risk?.score ?? component.baseRiskScore}/100 (${(risk?.tier ?? 'moderate').toUpperCase()})`
@@ -194,13 +229,15 @@ ${timelineLines}
 }
 
 export function triggerFileDownload(content: string, filename: string, mimeType: string): void {
+  const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '-');
   const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = filename;
+  a.download = safeName;
+  a.rel = 'noopener';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

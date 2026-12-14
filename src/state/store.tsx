@@ -18,8 +18,10 @@ import type {
   SupplierKeyRecord,
   SyncQueueItem,
   SyncState,
+  ToastMessage,
 } from '../types/domain';
 import {
+  canonicalCapsulePayload,
   canonicalFromIncident,
   generateSupplierKey,
   redactFreeText,
@@ -28,45 +30,65 @@ import {
 } from '../utils/crypto';
 import { getOrgById } from '../utils/risk';
 
-const STORAGE_KEY = 'rakshamesh_state_v1';
+const STORAGE_KEY = 'rakshamesh_state_v2';
 
 interface RakshaMeshContextValue {
   state: RakshaMeshState;
   orgs: typeof ORGANISATIONS;
+  toasts: ToastMessage[];
+  pushToast: (toast: Omit<ToastMessage, 'id'>) => void;
+  dismissToast: (id: string) => void;
   setActiveActor: (orgId: OrgId) => void;
   setActiveScreen: (screen: ScreenId) => void;
   openIncident: (incidentId: string) => void;
   openComponent: (componentId: string) => void;
   openPlaybookForIncident: (incidentId: string) => void;
   toggleOffline: () => void;
+  toggleSimulateSyncFailure: () => void;
   syncNow: () => Promise<void>;
+  retrySyncItem: (queueId: string) => Promise<void>;
+  discardQueueItem: (queueId: string) => void;
   submitSuspiciousEvent: (draft: NewEventDraft) => Promise<IncidentCapsule>;
   updateIncidentStatus: (incidentId: string, status: IncidentStatus) => void;
   acknowledgeWarning: (incidentId: string, supplierId: SupplierId) => void;
   togglePlaybookStep: (incidentId: string, stepId: string) => void;
   updatePlaybookNote: (incidentId: string, stepId: string, note: string) => void;
-  recordExportAudit: (incidentId: string, format: 'JSON' | 'Markdown' | 'Print') => void;
+  recordExportAudit: (incidentId: string, format: 'JSON' | 'Markdown' | 'Print', clean?: boolean) => void;
   dismissBanner: () => void;
   resetDemo: () => Promise<void>;
 }
 
 const RakshaMeshContext = createContext<RakshaMeshContextValue | null>(null);
 
-function loadPersistedState(): RakshaMeshState {
+function loadPersistedState(): { initial: RakshaMeshState; recoveredFromError: boolean } {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return buildInitialState();
+    if (!raw) return { initial: buildInitialState(), recoveredFromError: false };
     const parsed = JSON.parse(raw) as Partial<RakshaMeshState>;
-    if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.incidents) || !Array.isArray(parsed.components)) {
-      return buildInitialState();
+    if (
+      !parsed ||
+      parsed.version !== 2 ||
+      !Array.isArray(parsed.incidents) ||
+      !Array.isArray(parsed.components)
+    ) {
+      return { initial: buildInitialState(), recoveredFromError: true };
     }
     return {
-      ...buildInitialState(),
-      ...parsed,
-      isSyncing: false,
+      initial: {
+        ...buildInitialState(),
+        ...parsed,
+        isSyncing: false,
+        syncQueue: Array.isArray(parsed.syncQueue)
+          ? parsed.syncQueue.map((q) => ({
+              ...q,
+              status: q.status === 'syncing' ? 'pending' : (q.status ?? 'pending'),
+            }))
+          : [],
+      },
+      recoveredFromError: false,
     };
   } catch {
-    return buildInitialState();
+    return { initial: buildInitialState(), recoveredFromError: true };
   }
 }
 
@@ -86,19 +108,44 @@ function nextIncidentId(incidents: IncidentCapsule[]): string {
 }
 
 export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [state, setState] = useState<RakshaMeshState>(() => loadPersistedState());
+  const loaded = useMemo(() => loadPersistedState(), []);
+  const [state, setState] = useState<RakshaMeshState>(loaded.initial);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const hydratedRef = useRef(false);
+  const privateKeysRef = useRef<Partial<Record<SupplierId, CryptoKey>>>({});
 
-  // Persist to localStorage for offline-first durability
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback((toast: Omit<ToastMessage, 'id'>) => {
+    const id = makeId('toast');
+    setToasts((prev) => [...prev.slice(-3), { ...toast, id }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
+  useEffect(() => {
+    if (loaded.recoveredFromError) {
+      pushToast({
+        kind: 'warning',
+        title: 'Local demo store restored',
+        description: 'Corrupted or outdated local data was reset to seeded demo state.',
+      });
+    }
+  }, [loaded.recoveredFromError, pushToast]);
+
+  // Persist to localStorage without ever storing private ECDSA signing keys
   useEffect(() => {
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...state, isSyncing: false }));
     } catch {
-      // Ignore storage quota errors in restricted sandboxes
+      // Storage quota errors are non-fatal in restricted sandboxes
     }
   }, [state]);
 
-  // Hydrate real Web Crypto ECDSA P-256 keys once and sign seeded capsules if placeholders exist
+  // Generate non-extractable in-memory ECDSA P-256 keys once and sign placeholder seeded capsules
   useEffect(() => {
     if (hydratedRef.current) return;
     hydratedRef.current = true;
@@ -106,13 +153,12 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     const hydrateCrypto = async () => {
       const supplierIds: SupplierId[] = ['sup-a', 'sup-b', 'sup-c'];
       const updatedKeys: Record<SupplierId, SupplierKeyRecord> = { ...state.keys };
-      let keysChanged = false;
 
       for (const id of supplierIds) {
-        const existing = updatedKeys[id];
-        if (!existing || !existing.privateKeyJwk || !existing.publicKeyJwk) {
-          updatedKeys[id] = await generateSupplierKey(id);
-          keysChanged = true;
+        const generated = await generateSupplierKey(id);
+        updatedKeys[id] = generated.record;
+        if (generated.privateKey) {
+          privateKeysRef.current[id] = generated.privateKey;
         }
       }
 
@@ -120,7 +166,10 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         inc.signature.signatureValue.startsWith('DEMO-SEED-SIGNATURE'),
       );
 
-      if (!keysChanged && !seedSigMissing) return;
+      if (!seedSigMissing) {
+        setState((prev) => ({ ...prev, keys: updatedKeys }));
+        return;
+      }
 
       const updatedIncidents = await Promise.all(
         state.incidents.map(async (inc) => {
@@ -131,6 +180,7 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           const signature = await signCanonicalPayload(
             payload,
             keyRecord,
+            privateKeysRef.current[inc.originOrgId],
             `${org.name} (Signing Enclave)`,
             inc.signature.signedAt,
           );
@@ -197,73 +247,240 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         actor: actor.shortName,
         category: 'sync',
         message: nextOffline
-          ? 'Switched node to OFFLINE / air-gapped mode. Changes will queue locally.'
+          ? 'Switched node to OFFLINE / air-gapped mode. New updates queue locally.'
           : `Link restored to ONLINE mode${prev.syncQueue.length > 0 ? ` (${prev.syncQueue.length} item${prev.syncQueue.length === 1 ? '' : 's'} ready to sync).` : '.'}`,
       };
       return {
         ...prev,
         isOffline: nextOffline,
-        activity: [item, ...prev.activity].slice(0, 60),
+        activity: [item, ...prev.activity].slice(0, 80),
       };
     });
+    pushToast({
+      kind: state.isOffline ? 'success' : 'warning',
+      title: state.isOffline ? 'Mesh link restored (Online)' : 'Air-gapped Offline mode active',
+      description: state.isOffline
+        ? 'Queued capsules can now be synchronised with the coordination hub.'
+        : 'All new actions are signed locally and held in the sync outbox.',
+    });
+  }, [pushToast, state.isOffline]);
+
+  const toggleSimulateSyncFailure = useCallback(() => {
+    setState((prev) => ({ ...prev, simulateSyncFailure: !prev.simulateSyncFailure }));
   }, []);
 
-  const syncNow = useCallback(async () => {
-    setState((prev) => {
-      if (prev.isOffline || prev.isSyncing) return prev;
-      return { ...prev, isSyncing: true };
-    });
+  const executeSync = useCallback(
+    async (targetIds?: string[]) => {
+      if (state.isOffline) {
+        pushToast({
+          kind: 'warning',
+          title: 'Cannot sync while offline',
+          description: 'Reconnect the mesh link before retrying queued items.',
+        });
+        return;
+      }
 
-    await new Promise((resolve) => window.setTimeout(resolve, 700));
+      const candidates = targetIds
+        ? state.syncQueue.filter((q) => targetIds.includes(q.id))
+        : state.syncQueue;
 
-    setState((prev) => {
-      if (prev.isOffline) return { ...prev, isSyncing: false };
+      if (candidates.length === 0) {
+        pushToast({
+          kind: 'info',
+          title: 'Already synchronised',
+          description: 'There are no pending or failed operations in the outbox.',
+        });
+        return;
+      }
+
+      const candidateIds = new Set(candidates.map((c) => c.id));
+      const candidateIncidentIds = new Set(
+        candidates.map((c) => c.incidentId).filter((x): x is string => Boolean(x)),
+      );
+
+      setState((prev) => ({
+        ...prev,
+        isSyncing: true,
+        syncQueue: prev.syncQueue.map((q) =>
+          candidateIds.has(q.id) ? { ...q, status: 'syncing' as const } : q,
+        ),
+        incidents: prev.incidents.map((inc) =>
+          candidateIncidentIds.has(inc.id) ? { ...inc, syncState: 'syncing' as const } : inc,
+        ),
+      }));
+
+      await new Promise((resolve) => window.setTimeout(resolve, 650));
+
       const now = new Date().toISOString();
-      const flushedCount = prev.syncQueue.length;
-      const actor = getOrgById(ORGANISATIONS, prev.activeActor);
+      const shouldFail = state.simulateSyncFailure;
 
-      const updatedIncidents = prev.incidents.map((inc) => {
-        const hadQueued = inc.syncState === 'queued' || inc.timeline.some((t) => t.syncState === 'queued');
-        if (!hadQueued) return inc;
+      if (shouldFail) {
+        setState((prev) => {
+          const actor = getOrgById(ORGANISATIONS, prev.activeActor);
+          return {
+            ...prev,
+            isSyncing: false,
+            syncQueue: prev.syncQueue.map((q) =>
+              candidateIds.has(q.id)
+                ? {
+                    ...q,
+                    status: 'failed' as const,
+                    retries: q.retries + 1,
+                    lastAttemptAt: now,
+                    errorMessage: 'Relay HTTP 503 — coordination hub unreachable (simulated).',
+                  }
+                : q,
+            ),
+            incidents: prev.incidents.map((inc) =>
+              candidateIncidentIds.has(inc.id)
+                ? {
+                    ...inc,
+                    syncState: 'failed' as const,
+                    timeline: [
+                      ...inc.timeline,
+                      {
+                        id: makeId('tl'),
+                        timestamp: now,
+                        actor: 'Mesh Sync Relay',
+                        actorOrgId: 'cc-01' as const,
+                        kind: 'sync' as const,
+                        message:
+                          'Sync attempt failed (HTTP 503 simulated relay outage). Item retained safely for retry.',
+                        syncState: 'failed' as const,
+                      },
+                    ],
+                  }
+                : inc,
+            ),
+            activity: [
+              {
+                id: makeId('act'),
+                timestamp: now,
+                actor: actor.shortName,
+                category: 'sync' as const,
+                message: `Sync failed for ${candidateIds.size} item${candidateIds.size === 1 ? '' : 's'} (simulated HTTP 503 relay outage).`,
+              },
+              ...prev.activity,
+            ].slice(0, 80),
+          };
+        });
+        pushToast({
+          kind: 'error',
+          title: 'Sync relay failed (HTTP 503 simulated)',
+          description: `${candidateIds.size} item${candidateIds.size === 1 ? '' : 's'} marked Failed. Turn off "Simulate relay outage" and retry.`,
+        });
+        return;
+      }
+
+      setState((prev) => {
+        const actor = getOrgById(ORGANISATIONS, prev.activeActor);
+        const remainingQueue = prev.syncQueue.filter((q) => !candidateIds.has(q.id));
+        const stillQueuedIncidents = new Set(
+          remainingQueue.map((q) => q.incidentId).filter((x): x is string => Boolean(x)),
+        );
+
+        const updatedIncidents = prev.incidents.map((inc) => {
+          if (!candidateIncidentIds.has(inc.id)) return inc;
+          const nextIncSync: SyncState = stillQueuedIncidents.has(inc.id) ? 'pending' : 'synced';
+          return {
+            ...inc,
+            syncState: nextIncSync,
+            timeline: [
+              ...inc.timeline.map((t) =>
+                t.syncState === 'pending' || t.syncState === 'failed' || t.syncState === 'syncing'
+                  ? { ...t, syncState: 'synced' as const }
+                  : t,
+              ),
+              {
+                id: makeId('tl'),
+                timestamp: now,
+                actor: 'Mesh Sync Relay',
+                actorOrgId: 'cc-01' as const,
+                kind: 'sync' as const,
+                message: 'Reconciled offline capsule update with coordination mesh.',
+                syncState: 'synced' as const,
+              },
+            ],
+          };
+        });
+
         return {
-          ...inc,
-          syncState: 'synced' as const,
-          timeline: [
-            ...inc.timeline.map((t) => ({ ...t, syncState: 'synced' as const })),
+          ...prev,
+          isSyncing: false,
+          lastSyncedAt: now,
+          syncQueue: remainingQueue,
+          incidents: updatedIncidents,
+          activity: [
             {
-              id: makeId('tl'),
+              id: makeId('act'),
               timestamp: now,
-              actor: 'Mesh Sync Relay',
-              actorOrgId: 'cc-01' as const,
-              kind: 'sync' as const,
-              message: `Synchronised offline capsule updates (${flushedCount} queued operation${flushedCount === 1 ? '' : 's'} reconciled).`,
-              syncState: 'synced' as const,
+              actor: actor.shortName,
+              category: 'sync' as const,
+              message: `Synchronised ${candidateIds.size} queued operation${candidateIds.size === 1 ? '' : 's'} with coordination mesh.`,
             },
-          ],
+            ...prev.activity,
+          ].slice(0, 80),
         };
       });
 
-      const act: ActivityItem = {
-        id: makeId('act'),
-        timestamp: now,
-        actor: actor.shortName,
-        category: 'sync',
-        message:
-          flushedCount > 0
-            ? `Reconciled ${flushedCount} queued offline operation${flushedCount === 1 ? '' : 's'} with coordination mesh.`
-            : 'Verified mesh state — all capsules already synchronised.',
-      };
+      pushToast({
+        kind: 'success',
+        title: 'Synchronisation complete',
+        description: `${candidateIds.size} operation${candidateIds.size === 1 ? '' : 's'} reconciled and verified.`,
+      });
+    },
+    [pushToast, state.isOffline, state.simulateSyncFailure, state.syncQueue],
+  );
 
-      return {
-        ...prev,
-        isSyncing: false,
-        lastSyncedAt: now,
-        syncQueue: [],
-        incidents: updatedIncidents,
-        activity: [act, ...prev.activity].slice(0, 60),
-      };
-    });
-  }, []);
+  const syncNow = useCallback(async () => {
+    await executeSync();
+  }, [executeSync]);
+
+  const retrySyncItem = useCallback(
+    async (queueId: string) => {
+      await executeSync([queueId]);
+    },
+    [executeSync],
+  );
+
+  const discardQueueItem = useCallback(
+    (queueId: string) => {
+      setState((prev) => {
+        const target = prev.syncQueue.find((q) => q.id === queueId);
+        if (!target) return prev;
+        const remaining = prev.syncQueue.filter((q) => q.id !== queueId);
+        const stillQueuedForInc = target.incidentId
+          ? remaining.some((q) => q.incidentId === target.incidentId)
+          : false;
+        return {
+          ...prev,
+          syncQueue: remaining,
+          incidents: prev.incidents.map((inc) =>
+            inc.id === target.incidentId && !stillQueuedForInc && inc.syncState !== 'synced'
+              ? { ...inc, syncState: 'synced' }
+              : inc,
+          ),
+          activity: [
+            {
+              id: makeId('act'),
+              timestamp: new Date().toISOString(),
+              actor: getOrgById(ORGANISATIONS, prev.activeActor).shortName,
+              category: 'sync' as const,
+              message: `Removed outbox item: ${target.label}.`,
+              incidentId: target.incidentId,
+            },
+            ...prev.activity,
+          ].slice(0, 80),
+        };
+      });
+      pushToast({
+        kind: 'info',
+        title: 'Outbox item removed',
+        description: 'Local capsule remains archived in your workspace.',
+      });
+    },
+    [pushToast],
+  );
 
   const submitSuspiciousEvent = useCallback(
     async (draft: NewEventDraft): Promise<IncidentCapsule> => {
@@ -272,9 +489,21 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       const component = state.components.find((c) => c.id === draft.componentId) ?? state.components[0];
       const newId = nextIncidentId(state.incidents);
       const isOffline = state.isOffline;
-      const syncState: SyncState = isOffline ? 'queued' : 'synced';
+      const syncState: SyncState = isOffline ? 'pending' : 'synced';
 
-      const { sanitized: redactedSummary, replacements } = redactFreeText(draft.summary);
+      const extraSecrets = [
+        { value: draft.affectedAssetInternal, token: '[REDACTED-ASSET]' },
+        { value: draft.internalHostIp, token: '[REDACTED-IP]' },
+        { value: draft.operatorBadge, token: '[REDACTED-OPERATOR]' },
+        { value: draft.facilityBay, token: '[REDACTED-FACILITY]' },
+      ];
+
+      const titleRedaction = redactFreeText(draft.title, extraSecrets);
+      const summaryRedaction = redactFreeText(draft.summary, extraSecrets);
+      const noteRedaction = redactFreeText(draft.indicatorNote, extraSecrets);
+      const totalInlineReplacements =
+        titleRedaction.replacements + summaryRedaction.replacements + noteRedaction.replacements;
+
       const redactedFields: RedactedFieldRecord[] = [
         {
           field: 'affectedAssetInternal',
@@ -316,25 +545,38 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         'sup-c': '#SDW-41',
       };
       const reporterAlias = `Tier-1 Supplier (Anonymised · Hash ${suffixMap[draft.originOrgId]})`;
+      const safeTitle = titleRedaction.sanitized.trim();
+      const safeSummary = summaryRedaction.sanitized.trim();
+      const safeIndicatorNote =
+        noteRedaction.sanitized.trim() || 'Reported during defensive integrity check.';
 
-      const canonical = JSON.stringify({
+      const canonical = canonicalCapsulePayload({
         id: newId,
-        title: draft.title.trim(),
+        title: safeTitle,
         componentId: component.id,
         severity: draft.severity,
         tlp: 'TLP:AMBER',
         affectedAssetAlias: draft.affectedAssetAlias.trim() || 'Protected Subsystem Class [REDACTED]',
         reporterAlias,
         detectedAt: now,
-        summary: redactedSummary,
+        summary: safeSummary,
         redactionManifestHash: manifestHash,
-        indicatorValues: [draft.indicatorValue.trim()].sort(),
+        indicatorValues: [draft.indicatorValue.trim()],
       });
 
-      const keyRecord = state.keys[draft.originOrgId] ?? (await generateSupplierKey(draft.originOrgId));
+      let keyRecord = state.keys[draft.originOrgId];
+      let privKey = privateKeysRef.current[draft.originOrgId];
+      if (!keyRecord || (keyRecord.mode === 'webcrypto-ecdsa-p256' && !privKey)) {
+        const generated = await generateSupplierKey(draft.originOrgId);
+        keyRecord = generated.record;
+        privKey = generated.privateKey;
+        if (privKey) privateKeysRef.current[draft.originOrgId] = privKey;
+      }
+
       const signature = await signCanonicalPayload(
         canonical,
         keyRecord,
+        privKey,
         `${originOrg.name} (Signing Enclave)`,
         now,
       );
@@ -359,8 +601,8 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       const newCapsule: IncidentCapsule = {
         id: newId,
         capsuleHash,
-        title: draft.title.trim(),
-        summary: redactedSummary,
+        title: safeTitle,
+        summary: safeSummary,
         eventType: draft.eventType,
         severity: draft.severity,
         status: 'triage',
@@ -375,7 +617,7 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         syncState,
         redactionStatus: {
           policyName: 'RM-PRIV-STRICT v2.1',
-          redactedFieldCount: redactedFields.length + replacements,
+          redactedFieldCount: redactedFields.length + totalInlineReplacements,
           piiRemoved: true,
           topologyMasked: true,
           manifestHash,
@@ -388,7 +630,7 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             type: draft.indicatorType,
             value: draft.indicatorValue.trim(),
             confidence: 'high',
-            note: draft.indicatorNote.trim() || 'Reported during defensive integrity check.',
+            note: safeIndicatorNote,
             redacted: false,
           },
         ],
@@ -409,7 +651,7 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             actor: 'RakshaMesh Redaction Engine',
             actorOrgId: draft.originOrgId,
             kind: 'redaction',
-            message: `${redactedFields.length + replacements} sensitive fields/tokens scrubbed (${replacements} inline summary token${replacements === 1 ? '' : 's'}).`,
+            message: `${redactedFields.length + totalInlineReplacements} sensitive fields/tokens scrubbed (${totalInlineReplacements} inline token${totalInlineReplacements === 1 ? '' : 's'}).`,
             syncState,
           },
           {
@@ -445,8 +687,8 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
                   actor: 'Offline Sync Queue',
                   actorOrgId: draft.originOrgId,
                   kind: 'sync' as const,
-                  message: 'Node is offline — capsule persisted locally and queued for coordination mesh sync.',
-                  syncState: 'queued' as const,
+                  message: 'Node is offline — capsule persisted locally and queued (pending) for mesh sync.',
+                  syncState: 'pending' as const,
                 },
               ]
             : []),
@@ -464,6 +706,7 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             createdAt: now,
             payloadHash: capsuleHash,
             retries: 0,
+            status: 'pending',
           }
         : null;
 
@@ -477,6 +720,7 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         selectedComponentId: component.id,
         activeScreen: 'incidents',
         lastSyncedAt: isOffline ? prev.lastSyncedAt : now,
+        keys: { ...prev.keys, [draft.originOrgId]: keyRecord },
         incidents: [newCapsule, ...prev.incidents],
         components: prev.components.map((c) =>
           c.id === component.id && draft.indicatorType === 'checksum_drift'
@@ -494,223 +738,263 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             category: 'incident' as const,
             message: `Created redacted, signed capsule ${newId} for ${component.name}${
               partnerWarnings.length > 0 ? ` — warned ${partnerNames}` : ''
-            }${isOffline ? ' (queued offline)' : ''}.`,
+            }${isOffline ? ' (pending offline sync)' : ''}.`,
             incidentId: newId,
             componentId: component.id,
           },
           ...prev.activity,
-        ].slice(0, 60),
+        ].slice(0, 80),
       }));
+
+      pushToast({
+        kind: isOffline ? 'warning' : 'success',
+        title: isOffline ? `Capsule ${newId} queued offline` : `Capsule ${newId} created & synced`,
+        description:
+          partnerWarnings.length > 0
+            ? `Redacted, signed, and alerted ${partnerNames}.`
+            : 'Redacted and signed. No other supplier shares this component.',
+      });
 
       return newCapsule;
     },
-    [state.components, state.incidents, state.isOffline, state.keys],
+    [pushToast, state.components, state.incidents, state.isOffline, state.keys],
   );
 
-  const updateIncidentStatus = useCallback((incidentId: string, status: IncidentStatus) => {
-    setState((prev) => {
-      const now = new Date().toISOString();
-      const actor = getOrgById(ORGANISATIONS, prev.activeActor);
-      const syncState: SyncState = prev.isOffline ? 'queued' : 'synced';
-      const target = prev.incidents.find((i) => i.id === incidentId);
-      if (!target || target.status === status) return prev;
+  const updateIncidentStatus = useCallback(
+    (incidentId: string, status: IncidentStatus) => {
+      const target = state.incidents.find((i) => i.id === incidentId);
+      if (!target || target.status === status) return;
+      setState((prev) => {
+        const now = new Date().toISOString();
+        const actor = getOrgById(ORGANISATIONS, prev.activeActor);
+        const syncState: SyncState = prev.isOffline ? 'pending' : 'synced';
 
-      const queueItem: SyncQueueItem | null = prev.isOffline
-        ? {
-            id: makeId('q'),
-            kind: 'status_update',
-            incidentId,
-            label: `Update ${incidentId} status → ${status.toUpperCase()}`,
-            originOrgId: prev.activeActor,
-            createdAt: now,
-            payloadHash: target.capsuleHash,
-            retries: 0,
-          }
-        : null;
+        const queueItem: SyncQueueItem | null = prev.isOffline
+          ? {
+              id: makeId('q'),
+              kind: 'status_update',
+              incidentId,
+              label: `Update ${incidentId} status → ${status.toUpperCase()}`,
+              originOrgId: prev.activeActor,
+              createdAt: now,
+              payloadHash: target.capsuleHash,
+              retries: 0,
+              status: 'pending',
+            }
+          : null;
 
-      return {
-        ...prev,
-        lastSyncedAt: prev.isOffline ? prev.lastSyncedAt : now,
-        incidents: prev.incidents.map((inc) =>
-          inc.id === incidentId
-            ? {
-                ...inc,
-                status,
-                updatedAt: now,
-                syncState: prev.isOffline ? 'queued' : inc.syncState,
-                timeline: [
-                  ...inc.timeline,
-                  {
-                    id: makeId('tl'),
-                    timestamp: now,
-                    actor: actor.shortName,
-                    actorOrgId: prev.activeActor,
-                    kind: 'status',
-                    message: `Incident status updated from ${inc.status.toUpperCase()} to ${status.toUpperCase()}.`,
-                    syncState,
-                  },
-                ],
-              }
-            : inc,
-        ),
-        syncQueue: queueItem ? [queueItem, ...prev.syncQueue] : prev.syncQueue,
-        activity: [
-          {
-            id: makeId('act'),
-            timestamp: now,
-            actor: actor.shortName,
-            category: 'incident' as const,
-            message: `Moved ${incidentId} to ${status.toUpperCase()}${prev.isOffline ? ' (queued offline)' : ''}.`,
-            incidentId,
-          },
-          ...prev.activity,
-        ].slice(0, 60),
-      };
-    });
-  }, []);
+        return {
+          ...prev,
+          lastSyncedAt: prev.isOffline ? prev.lastSyncedAt : now,
+          incidents: prev.incidents.map((inc) =>
+            inc.id === incidentId
+              ? {
+                  ...inc,
+                  status,
+                  updatedAt: now,
+                  syncState: prev.isOffline ? 'pending' : inc.syncState,
+                  timeline: [
+                    ...inc.timeline,
+                    {
+                      id: makeId('tl'),
+                      timestamp: now,
+                      actor: actor.shortName,
+                      actorOrgId: prev.activeActor,
+                      kind: 'status',
+                      message: `Incident status updated from ${inc.status.toUpperCase()} to ${status.toUpperCase()}.`,
+                      syncState,
+                    },
+                  ],
+                }
+              : inc,
+          ),
+          syncQueue: queueItem ? [queueItem, ...prev.syncQueue] : prev.syncQueue,
+          activity: [
+            {
+              id: makeId('act'),
+              timestamp: now,
+              actor: actor.shortName,
+              category: 'incident' as const,
+              message: `Moved ${incidentId} to ${status.toUpperCase()}${prev.isOffline ? ' (pending offline sync)' : ''}.`,
+              incidentId,
+            },
+            ...prev.activity,
+          ].slice(0, 80),
+        };
+      });
+      pushToast({
+        kind: 'info',
+        title: `${incidentId} → ${status.toUpperCase()}`,
+        description: state.isOffline ? 'Change saved locally in sync outbox.' : 'Status synced to mesh.',
+      });
+    },
+    [pushToast, state.incidents, state.isOffline],
+  );
 
-  const acknowledgeWarning = useCallback((incidentId: string, supplierId: SupplierId) => {
-    setState((prev) => {
-      const now = new Date().toISOString();
+  const acknowledgeWarning = useCallback(
+    (incidentId: string, supplierId: SupplierId) => {
       const org = getOrgById(ORGANISATIONS, supplierId);
-      const syncState: SyncState = prev.isOffline ? 'queued' : 'synced';
-      const target = prev.incidents.find((i) => i.id === incidentId);
-      if (!target) return prev;
+      setState((prev) => {
+        const now = new Date().toISOString();
+        const syncState: SyncState = prev.isOffline ? 'pending' : 'synced';
+        const target = prev.incidents.find((i) => i.id === incidentId);
+        if (!target) return prev;
 
-      const queueItem: SyncQueueItem | null = prev.isOffline
-        ? {
-            id: makeId('q'),
-            kind: 'partner_ack',
-            incidentId,
-            label: `${org.shortName} acknowledged warning on ${incidentId}`,
-            originOrgId: supplierId,
-            createdAt: now,
-            payloadHash: target.capsuleHash,
-            retries: 0,
-          }
-        : null;
+        const queueItem: SyncQueueItem | null = prev.isOffline
+          ? {
+              id: makeId('q'),
+              kind: 'partner_ack',
+              incidentId,
+              label: `${org.shortName} acknowledged warning on ${incidentId}`,
+              originOrgId: supplierId,
+              createdAt: now,
+              payloadHash: target.capsuleHash,
+              retries: 0,
+              status: 'pending',
+            }
+          : null;
 
-      return {
-        ...prev,
-        lastSyncedAt: prev.isOffline ? prev.lastSyncedAt : now,
-        incidents: prev.incidents.map((inc) =>
-          inc.id === incidentId
-            ? {
-                ...inc,
-                updatedAt: now,
-                partnerWarnings: inc.partnerWarnings.map((w) =>
-                  w.supplierId === supplierId
-                    ? {
-                        ...w,
-                        status: 'acknowledged',
-                        acknowledgedAt: now,
-                        acknowledgedBy: `${org.name} Duty Officer`,
-                      }
-                    : w,
-                ),
-                timeline: [
-                  ...inc.timeline,
-                  {
-                    id: makeId('tl'),
-                    timestamp: now,
-                    actor: org.name,
-                    actorOrgId: supplierId,
-                    kind: 'ack',
-                    message: `${org.shortName} acknowledged shared-component warning and began local digest verification.`,
-                    syncState,
-                  },
-                ],
-              }
-            : inc,
-        ),
-        syncQueue: queueItem ? [queueItem, ...prev.syncQueue] : prev.syncQueue,
-        activity: [
-          {
-            id: makeId('act'),
-            timestamp: now,
-            actor: org.shortName,
-            category: 'warning' as const,
-            message: `Acknowledged warning for ${incidentId}${prev.isOffline ? ' (queued offline)' : ''}.`,
-            incidentId,
-            componentId: target.componentId,
-          },
-          ...prev.activity,
-        ].slice(0, 60),
-      };
-    });
-  }, []);
+        return {
+          ...prev,
+          lastSyncedAt: prev.isOffline ? prev.lastSyncedAt : now,
+          incidents: prev.incidents.map((inc) =>
+            inc.id === incidentId
+              ? {
+                  ...inc,
+                  updatedAt: now,
+                  partnerWarnings: inc.partnerWarnings.map((w) =>
+                    w.supplierId === supplierId
+                      ? {
+                          ...w,
+                          status: 'acknowledged',
+                          acknowledgedAt: now,
+                          acknowledgedBy: `${org.name} Duty Officer`,
+                        }
+                      : w,
+                  ),
+                  timeline: [
+                    ...inc.timeline,
+                    {
+                      id: makeId('tl'),
+                      timestamp: now,
+                      actor: org.name,
+                      actorOrgId: supplierId,
+                      kind: 'ack',
+                      message: `${org.shortName} acknowledged shared-component warning and began local digest verification.`,
+                      syncState,
+                    },
+                  ],
+                }
+              : inc,
+          ),
+          syncQueue: queueItem ? [queueItem, ...prev.syncQueue] : prev.syncQueue,
+          activity: [
+            {
+              id: makeId('act'),
+              timestamp: now,
+              actor: org.shortName,
+              category: 'warning' as const,
+              message: `Acknowledged warning for ${incidentId}${prev.isOffline ? ' (pending offline sync)' : ''}.`,
+              incidentId,
+              componentId: target.componentId,
+            },
+            ...prev.activity,
+          ].slice(0, 80),
+        };
+      });
+      pushToast({
+        kind: 'success',
+        title: `${org.shortName} warning acknowledged`,
+        description: state.isOffline
+          ? 'Acknowledgement queued offline for delivery.'
+          : 'Recorded in capsule timeline.',
+      });
+    },
+    [pushToast, state.isOffline],
+  );
 
-  const togglePlaybookStep = useCallback((incidentId: string, stepId: string) => {
-    setState((prev) => {
-      const now = new Date().toISOString();
-      const actor = getOrgById(ORGANISATIONS, prev.activeActor);
-      const syncState: SyncState = prev.isOffline ? 'queued' : 'synced';
-      const target = prev.incidents.find((i) => i.id === incidentId);
+  const togglePlaybookStep = useCallback(
+    (incidentId: string, stepId: string) => {
+      const target = state.incidents.find((i) => i.id === incidentId);
       const step = target?.playbook.find((s) => s.id === stepId);
-      if (!target || !step) return prev;
+      if (!target || !step) return;
       const nextDone = !step.completed;
 
-      const queueItem: SyncQueueItem | null = prev.isOffline
-        ? {
-            id: makeId('q'),
-            kind: 'playbook_step',
-            incidentId,
-            label: `${nextDone ? 'Complete' : 'Reopen'} playbook step "${step.title}" (${incidentId})`,
-            originOrgId: prev.activeActor,
-            createdAt: now,
-            payloadHash: target.capsuleHash,
-            retries: 0,
-          }
-        : null;
+      setState((prev) => {
+        const now = new Date().toISOString();
+        const actor = getOrgById(ORGANISATIONS, prev.activeActor);
+        const syncState: SyncState = prev.isOffline ? 'pending' : 'synced';
 
-      return {
-        ...prev,
-        lastSyncedAt: prev.isOffline ? prev.lastSyncedAt : now,
-        incidents: prev.incidents.map((inc) =>
-          inc.id === incidentId
-            ? {
-                ...inc,
-                updatedAt: now,
-                playbook: inc.playbook.map((s) =>
-                  s.id === stepId
-                    ? {
-                        ...s,
-                        completed: nextDone,
-                        completedAt: nextDone ? now : undefined,
-                        completedBy: nextDone ? actor.shortName : undefined,
-                      }
-                    : s,
-                ),
-                timeline: [
-                  ...inc.timeline,
-                  {
-                    id: makeId('tl'),
-                    timestamp: now,
-                    actor: actor.shortName,
-                    actorOrgId: prev.activeActor,
-                    kind: 'playbook',
-                    message: `${nextDone ? 'Completed' : 'Reopened'} playbook step: ${step.title}.`,
-                    syncState,
-                  },
-                ],
-              }
-            : inc,
-        ),
-        syncQueue: queueItem ? [queueItem, ...prev.syncQueue] : prev.syncQueue,
-        activity: [
-          {
-            id: makeId('act'),
-            timestamp: now,
-            actor: actor.shortName,
-            category: 'playbook' as const,
-            message: `${nextDone ? 'Completed' : 'Reopened'} "${step.title}" on ${incidentId}.`,
-            incidentId,
-          },
-          ...prev.activity,
-        ].slice(0, 60),
-      };
-    });
-  }, []);
+        const queueItem: SyncQueueItem | null = prev.isOffline
+          ? {
+              id: makeId('q'),
+              kind: 'playbook_step',
+              incidentId,
+              label: `${nextDone ? 'Complete' : 'Reopen'} playbook step "${step.title}" (${incidentId})`,
+              originOrgId: prev.activeActor,
+              createdAt: now,
+              payloadHash: target.capsuleHash,
+              retries: 0,
+              status: 'pending',
+            }
+          : null;
+
+        return {
+          ...prev,
+          lastSyncedAt: prev.isOffline ? prev.lastSyncedAt : now,
+          incidents: prev.incidents.map((inc) =>
+            inc.id === incidentId
+              ? {
+                  ...inc,
+                  updatedAt: now,
+                  playbook: inc.playbook.map((s) =>
+                    s.id === stepId
+                      ? {
+                          ...s,
+                          completed: nextDone,
+                          completedAt: nextDone ? now : undefined,
+                          completedBy: nextDone ? actor.shortName : undefined,
+                        }
+                      : s,
+                  ),
+                  timeline: [
+                    ...inc.timeline,
+                    {
+                      id: makeId('tl'),
+                      timestamp: now,
+                      actor: actor.shortName,
+                      actorOrgId: prev.activeActor,
+                      kind: 'playbook',
+                      message: `${nextDone ? 'Completed' : 'Reopened'} playbook step: ${step.title}.`,
+                      syncState,
+                    },
+                  ],
+                }
+              : inc,
+          ),
+          syncQueue: queueItem ? [queueItem, ...prev.syncQueue] : prev.syncQueue,
+          activity: [
+            {
+              id: makeId('act'),
+              timestamp: now,
+              actor: actor.shortName,
+              category: 'playbook' as const,
+              message: `${nextDone ? 'Completed' : 'Reopened'} "${step.title}" on ${incidentId}.`,
+              incidentId,
+            },
+            ...prev.activity,
+          ].slice(0, 80),
+        };
+      });
+
+      pushToast({
+        kind: nextDone ? 'success' : 'info',
+        title: nextDone ? 'Playbook step completed' : 'Playbook step reopened',
+        description: step.title,
+      });
+    },
+    [pushToast, state.incidents],
+  );
 
   const updatePlaybookNote = useCallback((incidentId: string, stepId: string, note: string) => {
     setState((prev) => ({
@@ -726,52 +1010,63 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     }));
   }, []);
 
-  const recordExportAudit = useCallback((incidentId: string, format: 'JSON' | 'Markdown' | 'Print') => {
-    setState((prev) => {
-      const now = new Date().toISOString();
-      const actor = getOrgById(ORGANISATIONS, prev.activeActor);
-      const syncState: SyncState = prev.isOffline ? 'queued' : 'synced';
-      return {
-        ...prev,
-        exportCount: prev.exportCount + 1,
-        incidents: prev.incidents.map((inc) =>
-          inc.id === incidentId
-            ? {
-                ...inc,
-                playbook: inc.playbook.map((s) =>
-                  s.id === 'rep-2' && !s.completed
-                    ? { ...s, completed: true, completedAt: now, completedBy: actor.shortName }
-                    : s,
-                ),
-                timeline: [
-                  ...inc.timeline,
-                  {
-                    id: makeId('tl'),
-                    timestamp: now,
-                    actor: actor.shortName,
-                    actorOrgId: prev.activeActor,
-                    kind: 'export',
-                    message: `Exported redacted structured incident summary (${format}).`,
-                    syncState,
-                  },
-                ],
-              }
-            : inc,
-        ),
-        activity: [
-          {
-            id: makeId('act'),
-            timestamp: now,
-            actor: actor.shortName,
-            category: 'export' as const,
-            message: `Exported ${format} summary for ${incidentId}.`,
-            incidentId,
-          },
-          ...prev.activity,
-        ].slice(0, 60),
-      };
-    });
-  }, []);
+  const recordExportAudit = useCallback(
+    (incidentId: string, format: 'JSON' | 'Markdown' | 'Print', clean = true) => {
+      setState((prev) => {
+        const now = new Date().toISOString();
+        const actor = getOrgById(ORGANISATIONS, prev.activeActor);
+        const syncState: SyncState = prev.isOffline ? 'pending' : 'synced';
+        return {
+          ...prev,
+          exportCount: prev.exportCount + 1,
+          incidents: prev.incidents.map((inc) =>
+            inc.id === incidentId
+              ? {
+                  ...inc,
+                  playbook: inc.playbook.map((s) =>
+                    s.id === 'rep-2' && !s.completed
+                      ? { ...s, completed: true, completedAt: now, completedBy: actor.shortName }
+                      : s,
+                  ),
+                  timeline: [
+                    ...inc.timeline,
+                    {
+                      id: makeId('tl'),
+                      timestamp: now,
+                      actor: actor.shortName,
+                      actorOrgId: prev.activeActor,
+                      kind: 'export',
+                      message: `Exported redacted structured incident summary (${format}).`,
+                      syncState,
+                    },
+                  ],
+                }
+              : inc,
+          ),
+          activity: [
+            {
+              id: makeId('act'),
+              timestamp: now,
+              actor: actor.shortName,
+              category: 'export' as const,
+              message: `Exported ${format} summary for ${incidentId}.`,
+              incidentId,
+            },
+            ...prev.activity,
+          ].slice(0, 80),
+        };
+      });
+
+      pushToast({
+        kind: clean ? 'success' : 'warning',
+        title: `${format} summary exported`,
+        description: clean
+          ? `Zero sensitive-field leakage verified for ${incidentId}.`
+          : `Export generated — review redaction warnings on ${incidentId}.`,
+      });
+    },
+    [pushToast],
+  );
 
   const dismissBanner = useCallback(() => {
     setState((prev) => ({ ...prev, bannerDismissed: true }));
@@ -782,7 +1077,9 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     const supplierIds: SupplierId[] = ['sup-a', 'sup-b', 'sup-c'];
     const keys: Record<SupplierId, SupplierKeyRecord> = { ...fresh.keys };
     for (const id of supplierIds) {
-      keys[id] = await generateSupplierKey(id);
+      const generated = await generateSupplierKey(id);
+      keys[id] = generated.record;
+      if (generated.privateKey) privateKeysRef.current[id] = generated.privateKey;
     }
     const signedIncidents = await Promise.all(
       INITIAL_INCIDENTS.map(async (inc) => {
@@ -790,6 +1087,7 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         const signature = await signCanonicalPayload(
           canonicalFromIncident(inc),
           keys[inc.originOrgId],
+          privateKeysRef.current[inc.originOrgId],
           `${org.name} (Signing Enclave)`,
           inc.signature.signedAt,
         );
@@ -801,21 +1099,32 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(resetState));
     } catch {
-      // Ignore
+      // Ignore storage quota errors
     }
-  }, []);
+    pushToast({
+      kind: 'success',
+      title: 'Demo dataset restored',
+      description: 'Seeded suppliers, 7 components, 4 capsules, and sync states reset cleanly.',
+    });
+  }, [pushToast]);
 
   const value = useMemo<RakshaMeshContextValue>(
     () => ({
       state,
       orgs: ORGANISATIONS,
+      toasts,
+      pushToast,
+      dismissToast,
       setActiveActor,
       setActiveScreen,
       openIncident,
       openComponent,
       openPlaybookForIncident,
       toggleOffline,
+      toggleSimulateSyncFailure,
       syncNow,
+      retrySyncItem,
+      discardQueueItem,
       submitSuspiciousEvent,
       updateIncidentStatus,
       acknowledgeWarning,
@@ -827,13 +1136,19 @@ export const RakshaMeshProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     }),
     [
       state,
+      toasts,
+      pushToast,
+      dismissToast,
       setActiveActor,
       setActiveScreen,
       openIncident,
       openComponent,
       openPlaybookForIncident,
       toggleOffline,
+      toggleSimulateSyncFailure,
       syncNow,
+      retrySyncItem,
+      discardQueueItem,
       submitSuspiciousEvent,
       updateIncidentStatus,
       acknowledgeWarning,
