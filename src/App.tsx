@@ -4,14 +4,17 @@ import {
   CloudOff,
   Cpu,
   LayoutDashboard,
+  LogOut,
   Menu,
   Network,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
+  UserCheck,
   Wifi,
   X,
 } from 'lucide-react';
+import { AuthModal } from './components/AuthModal';
 import { LogoMark } from './components/Badges';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { SubmitEventModal } from './components/SubmitEventModal';
@@ -23,8 +26,8 @@ import { OverviewDashboard } from './screens/OverviewDashboard';
 import { ResponsePlaybookScreen } from './screens/ResponsePlaybookScreen';
 import { SupplierNetworkScreen } from './screens/SupplierNetworkScreen';
 import { RakshaMeshProvider, useRakshaMesh } from './state/store';
-import type { OrgId, ScreenId } from './types/domain';
-import { formatRelativeTime } from './utils/risk';
+import type { ScreenId } from './types/domain';
+import { formatRelativeTime, getOrgById } from './utils/risk';
 
 const NAV_ITEMS: Array<{
   id: ScreenId;
@@ -34,17 +37,28 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: 'overview', label: 'Overview', sublabel: 'Risk & posture', icon: LayoutDashboard },
   { id: 'network', label: 'Supplier Network', sublabel: 'Component-risk graph', icon: Network },
-  { id: 'incidents', label: 'Incident Capsules', sublabel: 'Redacted & signed', icon: ShieldAlert },
+  { id: 'incidents', label: 'Incident Capsules', sublabel: 'Enclave & ECDH', icon: ShieldAlert },
   { id: 'passports', label: 'Component Passports', sublabel: 'SBOM & SHA-256', icon: Cpu },
   { id: 'playbook', label: 'Response Playbook', sublabel: '4-stage workflow', icon: ClipboardCheck },
 ];
 
 const Shell: React.FC = () => {
-  const { state, orgs, setActiveActor, setActiveScreen, toggleOffline, syncNow, resetDemo } =
-    useRakshaMesh();
+  const {
+    state,
+    orgs,
+    authLoading,
+    backendError,
+    login,
+    logout,
+    setActiveScreen,
+    toggleOffline,
+    syncNow,
+    resetDemo,
+  } = useRakshaMesh();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
   const [submitOpen, setSubmitOpen] = useState(false);
+  const [authOpen, setAuthOpen] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [submitComponentId, setSubmitComponentId] = useState<string | undefined>(undefined);
 
@@ -54,6 +68,31 @@ const Shell: React.FC = () => {
     setSidebarOpen(false);
   };
 
+  if (authLoading) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center bg-[#090f15] text-[#f1f5f9]">
+        <LogoMark className="h-12 w-12" />
+        <p className="mt-4 text-sm font-semibold text-teal-200">
+          Connecting to hardened RakshaMesh enclave server…
+        </p>
+      </div>
+    );
+  }
+
+  if (backendError) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#090f15] p-6 text-[#f1f5f9]">
+        <div className="max-w-md rounded-xl border border-red-400/45 bg-[#1a1014] p-6 text-center shadow-2xl">
+          <LogoMark className="mx-auto h-10 w-10" />
+          <h1 className="mt-3 text-lg font-bold text-red-100">Backend API Offline</h1>
+          <p className="mt-2 text-xs leading-relaxed text-red-100/85">{backendError}</p>
+          <p className="mt-3 font-mono text-[11px] text-amber-200">npm run start</p>
+        </div>
+      </div>
+    );
+  }
+
+  const activeOrg = getOrgById(orgs, state.activeActor);
   const activeIncidentCount = state.incidents.filter((i) => i.status !== 'resolved').length;
   const pendingCount = state.syncQueue.filter((q) => q.status === 'pending' || q.status === 'syncing').length;
   const failedCount = state.syncQueue.filter((q) => q.status === 'failed').length;
@@ -64,10 +103,10 @@ const Shell: React.FC = () => {
       {/* Classification / Demo Notice Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-400/35 bg-[#1b170b] px-4 py-1 text-[11px] font-medium tracking-wider text-amber-100 no-print">
         <span className="uppercase">
-          DEMO DATA // UNCLASSIFIED · SYNTHETIC DEFENCE SUPPLY-CHAIN SCENARIO
+          DEMO DATA // UNCLASSIFIED · HARDENED SQLITE + AES-256-GCM + ECDH-P256
         </span>
         <span className="font-mono text-[10px] text-amber-100/90">
-          Defensive use only · Offline-first local store
+          Strict HTTP CSP · Server RBAC enforced
         </span>
       </div>
 
@@ -103,23 +142,30 @@ const Shell: React.FC = () => {
 
         {/* Right Command Controls */}
         <div className="flex flex-wrap items-center gap-2">
-          <label className="flex items-center gap-2 rounded-md border border-[#2a3f57] bg-[#101925] px-2.5 py-1.5">
-            <span className="hidden text-[10px] font-semibold uppercase tracking-wider text-[#a3b7cc] md:inline">
-              View as
-            </span>
-            <select
-              value={state.activeActor}
-              onChange={(e) => setActiveActor(e.target.value as OrgId)}
-              aria-label="Switch organisation perspective"
-              className="bg-transparent text-xs font-semibold text-[#f1f5f9] focus:outline-none"
+          {/* Authenticated Session Switcher (opens real scrypt login dialog!) */}
+          <div className="flex items-center overflow-hidden rounded-md border border-[#2a3f57] bg-[#101925]">
+            <button
+              type="button"
+              onClick={() => setAuthOpen(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-[#f1f5f9] hover:bg-[#172536]"
+              title="Switch authenticated organisation session"
             >
-              {orgs.map((o) => (
-                <option key={o.id} value={o.id} className="bg-[#0f1722] text-[#f1f5f9]">
-                  {o.shortName} — {o.code}
-                </option>
-              ))}
-            </select>
-          </label>
+              <UserCheck className="h-3.5 w-3.5 text-teal-300" />
+              <span>{activeOrg.shortName}</span>
+              <span className="hidden font-mono text-[10px] text-teal-200 md:inline">
+                ({activeOrg.code})
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void logout()}
+              className="border-l border-[#2a3f57] p-1.5 text-[#a3b7cc] hover:bg-[#172536] hover:text-white"
+              title="Sign out and revoke session cookie"
+              aria-label="Sign out"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+            </button>
+          </div>
 
           {/* Offline Toggle + Sync Queue Pill */}
           <div className="flex items-center overflow-hidden rounded-md border border-[#2a3f57] bg-[#101925]">
@@ -194,136 +240,135 @@ const Shell: React.FC = () => {
         </div>
       </header>
 
-      <div className="mx-auto flex w-full max-w-[1600px]">
-        {/* Persistent Sidebar Navigation */}
-        <aside
-          className={`${
-            sidebarOpen ? 'fixed inset-y-0 left-0 z-40 flex shadow-2xl' : 'hidden'
-          } w-64 shrink-0 flex-col justify-between border-r border-[#213245] bg-[#0c141d] pt-4 lg:sticky lg:top-[58px] lg:flex lg:max-h-[calc(100vh-58px)] lg:self-start no-print`}
-        >
-          <div className="space-y-3 overflow-y-auto px-3 pb-4">
-            <button
-              type="button"
-              onClick={() => openSubmit('cmp-rtos')}
-              className="flex w-full items-center justify-center gap-1.5 rounded-md bg-teal-500 px-3 py-2 text-xs font-bold text-[#041418] hover:bg-teal-400 sm:hidden"
-            >
-              <ShieldAlert className="h-4 w-4" />
-              Submit Suspicious Event
-            </button>
-
-            <nav className="space-y-1" aria-label="Main navigation">
-              {NAV_ITEMS.map((item) => {
-                const Icon = item.icon;
-                const isActive = state.activeScreen === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    aria-current={isActive ? 'page' : undefined}
-                    onClick={() => {
-                      setActiveScreen(item.id);
-                      setSidebarOpen(false);
-                    }}
-                    className={`flex w-full items-center gap-3 rounded-lg border px-3 py-2.5 text-left transition ${
-                      isActive
-                        ? 'border-teal-400/50 bg-teal-500/14 text-[#f1f5f9]'
-                        : 'border-transparent text-[#a3b7cc] hover:bg-[#142030] hover:text-[#f1f5f9]'
-                    }`}
-                  >
-                    <Icon
-                      className={`h-4.5 w-4.5 shrink-0 ${
-                        isActive ? 'text-teal-300' : 'text-[#8fa3b8]'
-                      }`}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-xs font-semibold">{item.label}</div>
-                      <div className="text-[10px] text-[#94a8bd]">{item.sublabel}</div>
-                    </div>
-                    {item.id === 'incidents' && activeIncidentCount > 0 && (
-                      <span className="rounded bg-orange-500/22 px-1.5 py-0.5 font-mono text-[10px] font-bold text-orange-100">
-                        {activeIncidentCount}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </nav>
-          </div>
-
-          {/* Sidebar Footer */}
-          <div className="space-y-3 border-t border-[#1e2e40] p-4">
-            <div className="rounded-lg border border-[#223447] bg-[#101925] p-3 text-[11px]">
-              <div className="font-semibold text-[#f1f5f9]">Sync Outbox Summary</div>
-              <div className="mt-1.5 flex items-center justify-between text-[#a3b7cc]">
-                <span>Pending</span>
-                <span className="font-mono font-semibold text-amber-200">{pendingCount}</span>
-              </div>
-              <div className="mt-0.5 flex items-center justify-between text-[#a3b7cc]">
-                <span>Failed (retryable)</span>
-                <span
-                  className={`font-mono font-semibold ${
-                    failedCount > 0 ? 'text-red-300' : 'text-[#a3b7cc]'
-                  }`}
-                >
-                  {failedCount}
-                </span>
-              </div>
-              <div className="mt-0.5 flex items-center justify-between text-[#a3b7cc]">
-                <span>Exports Logged</span>
-                <span className="font-mono font-semibold text-sky-200">{state.exportCount}</span>
-              </div>
+      {state.authenticated && (
+        <div className="mx-auto flex w-full max-w-[1600px]">
+          <aside
+            className={`${
+              sidebarOpen ? 'fixed inset-y-0 left-0 z-40 flex shadow-2xl' : 'hidden'
+            } w-64 shrink-0 flex-col justify-between border-r border-[#213245] bg-[#0c141d] pt-4 lg:sticky lg:top-[58px] lg:flex lg:max-h-[calc(100vh-58px)] lg:self-start no-print`}
+          >
+            <div className="space-y-3 overflow-y-auto px-3 pb-4">
               <button
                 type="button"
-                onClick={() => {
-                  setSyncOpen(true);
-                  setSidebarOpen(false);
-                }}
-                className="mt-2.5 w-full rounded border border-[#2d435c] bg-[#162333] py-1.5 text-[11px] font-semibold text-[#f1f5f9] hover:bg-[#1f3147]"
+                onClick={() => openSubmit('cmp-rtos')}
+                className="flex w-full items-center justify-center gap-1.5 rounded-md bg-teal-500 px-3 py-2 text-xs font-bold text-[#041418] hover:bg-teal-400 sm:hidden"
               >
-                Manage Sync Queue
+                <ShieldAlert className="h-4 w-4" />
+                Submit Suspicious Event
               </button>
+
+              <nav className="space-y-1" aria-label="Main navigation">
+                {NAV_ITEMS.map((item) => {
+                  const Icon = item.icon;
+                  const isActive = state.activeScreen === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-current={isActive ? 'page' : undefined}
+                      onClick={() => {
+                        setActiveScreen(item.id);
+                        setSidebarOpen(false);
+                      }}
+                      className={`flex w-full items-center gap-3 rounded-lg border px-3 py-2.5 text-left transition ${
+                        isActive
+                          ? 'border-teal-400/50 bg-teal-500/14 text-[#f1f5f9]'
+                          : 'border-transparent text-[#a3b7cc] hover:bg-[#142030] hover:text-[#f1f5f9]'
+                      }`}
+                    >
+                      <Icon
+                        className={`h-4.5 w-4.5 shrink-0 ${
+                          isActive ? 'text-teal-300' : 'text-[#8fa3b8]'
+                        }`}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-semibold">{item.label}</div>
+                        <div className="text-[10px] text-[#94a8bd]">{item.sublabel}</div>
+                      </div>
+                      {item.id === 'incidents' && activeIncidentCount > 0 && (
+                        <span className="rounded bg-orange-500/22 px-1.5 py-0.5 font-mono text-[10px] font-bold text-orange-100">
+                          {activeIncidentCount}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </nav>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setResetConfirmOpen(true)}
-              className="flex w-full items-center justify-center gap-1.5 rounded-md border border-[#2a3f57] bg-[#0f1722] px-3 py-1.5 text-[11px] font-semibold text-[#a3b7cc] hover:bg-[#172536] hover:text-white"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              Reset Seeded Demo Data
-            </button>
-          </div>
-        </aside>
+            <div className="space-y-3 border-t border-[#1e2e40] p-4">
+              <div className="rounded-lg border border-[#223447] bg-[#101925] p-3 text-[11px]">
+                <div className="font-semibold text-[#f1f5f9]">Sync Outbox Summary</div>
+                <div className="mt-1.5 flex items-center justify-between text-[#a3b7cc]">
+                  <span>Pending</span>
+                  <span className="font-mono font-semibold text-amber-200">{pendingCount}</span>
+                </div>
+                <div className="mt-0.5 flex items-center justify-between text-[#a3b7cc]">
+                  <span>Failed (retryable)</span>
+                  <span className={`font-mono font-semibold ${failedCount > 0 ? 'text-red-300' : 'text-[#a3b7cc]'}`}>
+                    {failedCount}
+                  </span>
+                </div>
+                <div className="mt-0.5 flex items-center justify-between text-[#a3b7cc]">
+                  <span>Exports Logged</span>
+                  <span className="font-mono font-semibold text-sky-200">{state.exportCount}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSyncOpen(true);
+                    setSidebarOpen(false);
+                  }}
+                  className="mt-2.5 w-full rounded border border-[#2d435c] bg-[#162333] py-1.5 text-[11px] font-semibold text-[#f1f5f9] hover:bg-[#1f3147]"
+                >
+                  Manage Sync Queue
+                </button>
+              </div>
 
-        {/* Mobile sidebar backdrop */}
-        {sidebarOpen && (
-          <div
-            className="fixed inset-0 z-30 bg-black/60 lg:hidden no-print"
-            onClick={() => setSidebarOpen(false)}
-          />
-        )}
+              <button
+                type="button"
+                onClick={() => setResetConfirmOpen(true)}
+                className="flex w-full items-center justify-center gap-1.5 rounded-md border border-[#2a3f57] bg-[#0f1722] px-3 py-1.5 text-[11px] font-semibold text-[#a3b7cc] hover:bg-[#172536] hover:text-white"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Reset Demo Database
+              </button>
+            </div>
+          </aside>
 
-        {/* Active Screen */}
-        <main className="min-w-0 flex-1 p-4 sm:p-6">
-          {state.activeScreen === 'overview' && (
-            <OverviewDashboard
-              onOpenSubmit={openSubmit}
-              onOpenSyncQueue={() => setSyncOpen(true)}
-            />
+          {sidebarOpen && (
+            <div className="fixed inset-0 z-30 bg-black/60 lg:hidden no-print" onClick={() => setSidebarOpen(false)} />
           )}
-          {state.activeScreen === 'network' && (
-            <SupplierNetworkScreen onOpenSubmit={openSubmit} />
-          )}
-          {state.activeScreen === 'incidents' && (
-            <IncidentCapsulesScreen onOpenSubmit={openSubmit} />
-          )}
-          {state.activeScreen === 'passports' && (
-            <ComponentPassportsScreen onOpenSubmit={openSubmit} />
-          )}
-          {state.activeScreen === 'playbook' && <ResponsePlaybookScreen />}
-        </main>
-      </div>
 
+          <main className="min-w-0 flex-1 p-4 sm:p-6">
+            {state.activeScreen === 'overview' && (
+              <OverviewDashboard
+                onOpenSubmit={openSubmit}
+                onOpenSyncQueue={() => setSyncOpen(true)}
+              />
+            )}
+            {state.activeScreen === 'network' && (
+              <SupplierNetworkScreen onOpenSubmit={openSubmit} />
+            )}
+            {state.activeScreen === 'incidents' && (
+              <IncidentCapsulesScreen onOpenSubmit={openSubmit} />
+            )}
+            {state.activeScreen === 'passports' && (
+              <ComponentPassportsScreen onOpenSubmit={openSubmit} />
+            )}
+            {state.activeScreen === 'playbook' && <ResponsePlaybookScreen />}
+          </main>
+        </div>
+      )}
+
+      <AuthModal
+        open={!state.authenticated || authOpen}
+        canClose={state.authenticated}
+        orgs={orgs}
+        initialOrgId={state.activeActor}
+        onLogin={login}
+        onClose={() => setAuthOpen(false)}
+      />
       <SyncQueueDrawer open={syncOpen} onClose={() => setSyncOpen(false)} />
       <SubmitEventModal
         open={submitOpen}
@@ -332,9 +377,9 @@ const Shell: React.FC = () => {
       />
       <ConfirmDialog
         open={resetConfirmOpen}
-        title="Reset Seeded Demo Data?"
-        description="This clears your local changes (new capsules, partner acknowledgements, playbook notes, and sync queue state) and restores the default synthetic demo dataset."
-        confirmLabel="Reset Demo Data"
+        title="Reset Demo Database?"
+        description="Re-seeds SQLite tables, encrypted AES-256-GCM enclave vault, and ECDH envelopes. Only the Coordination Centre session is authorised to perform this action (RBAC)."
+        confirmLabel="Reset Database"
         danger
         onCancel={() => setResetConfirmOpen(false)}
         onConfirm={() => {

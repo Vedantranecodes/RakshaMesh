@@ -315,10 +315,22 @@ function escapeRegExp(literal: string): string {
 export function redactFreeText(
   text: string,
   extraSecrets: Array<{ value: string; token: string }> = [],
+  customBlocklist: string[] = [],
 ): { sanitized: string; replacements: number; matchedTypes: string[] } {
   let replacements = 0;
   let sanitized = text;
   const matched = new Set<string>();
+
+  for (const word of customBlocklist) {
+    const val = word.trim();
+    if (val.length < 3) continue;
+    const regex = new RegExp(`\\b${escapeRegExp(val)}\\b`, 'gi');
+    sanitized = sanitized.replace(regex, () => {
+      replacements += 1;
+      matched.add('[REDACTED-BLOCKED]');
+      return '[REDACTED-BLOCKED]';
+    });
+  }
 
   for (const item of extraSecrets) {
     const val = item.value.trim();

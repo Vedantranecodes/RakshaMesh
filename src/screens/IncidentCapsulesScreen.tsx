@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
   ClipboardCheck,
@@ -16,24 +17,28 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  Unlock,
   XCircle,
 } from 'lucide-react';
 import { SeverityBadge, StatusBadge, SyncBadge } from '../components/Badges';
 import { useRakshaMesh } from '../state/store';
-import type { IncidentStatus, Severity, SupplierId, SyncState } from '../types/domain';
-import { canonicalFromIncident, makeShortDigest, verifyCapsuleSignature } from '../utils/crypto';
+import type {
+  DecryptedEnvelopeResponse,
+  EnclaveRawRecord,
+  IncidentStatus,
+  Severity,
+  SupplierId,
+  SyncState,
+} from '../types/domain';
+import { ApiError } from '../utils/api';
+import { makeShortDigest } from '../utils/crypto';
 import {
   buildMarkdownSummary,
   buildStructuredSummaryPayload,
   checkSummaryForLeakage,
   triggerFileDownload,
 } from '../utils/export';
-import {
-  canSeeUnredactedFields,
-  formatUtcTime,
-  getOrgById,
-  getPlaybookProgress,
-} from '../utils/risk';
+import { formatUtcTime, getOrgById, getPlaybookProgress } from '../utils/risk';
 
 interface IncidentCapsulesScreenProps {
   onOpenSubmit: (componentId?: string) => void;
@@ -52,13 +57,21 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
     updateIncidentStatus,
     acknowledgeWarning,
     recordExportAudit,
+    fetchOriginatorRawFields,
+    decryptMyEnvelope,
+    verifyIncidentLive,
   } = useRakshaMesh();
 
   const [query, setQuery] = useState('');
   const [severityFilter, setSeverityFilter] = useState<'all' | Severity>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | IncidentStatus>('all');
   const [syncFilter, setSyncFilter] = useState<'all' | SyncState>('all');
-  const [viewRaw, setViewRaw] = useState(false);
+  const [rawRecord, setRawRecord] = useState<{ incidentId: string; data: EnclaveRawRecord } | null>(null);
+  const [rawError, setRawError] = useState<{ incidentId: string; message: string } | null>(null);
+  const [loadingRaw, setLoadingRaw] = useState(false);
+  const [envelopeResult, setEnvelopeResult] = useState<{ incidentId: string; data: DecryptedEnvelopeResponse } | null>(null);
+  const [envelopeError, setEnvelopeError] = useState<{ incidentId: string; message: string } | null>(null);
+  const [decrypting, setDecrypting] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [verifyResult, setVerifyResult] = useState<{
     incidentId: string;
@@ -68,10 +81,14 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
     checkedAt: string;
   } | null>(null);
 
-  // Never keep raw originator view toggled open when switching active organisation
+  // Immediately clear decrypted/raw ephemeral views when switching session or capsule
   useEffect(() => {
-    setViewRaw(false);
-  }, [state.activeActor]);
+    setRawRecord(null);
+    setRawError(null);
+    setEnvelopeResult(null);
+    setEnvelopeError(null);
+    setVerifyResult(null);
+  }, [state.activeActor, state.selectedIncidentId]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -109,31 +126,78 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
     ? state.components.find((c) => c.id === selected.componentId)
     : undefined;
 
-  const canViewInternal = selected
-    ? canSeeUnredactedFields(state.activeActor, selected.originOrgId)
-    : false;
-
   const activeActorOrg = getOrgById(orgs, state.activeActor);
-  const originOrg = selected ? getOrgById(orgs, selected.originOrgId) : undefined;
   const playbookProgress = selected ? getPlaybookProgress(selected) : { completed: 0, total: 0, percent: 0 };
+
+  const activeRaw = selected && rawRecord?.incidentId === selected.id ? rawRecord.data : null;
+  const activeRawError = selected && rawError?.incidentId === selected.id ? rawError.message : null;
+  const activeEnvelope = selected && envelopeResult?.incidentId === selected.id ? envelopeResult.data : null;
+  const activeEnvelopeError = selected && envelopeError?.incidentId === selected.id ? envelopeError.message : null;
+
+  const handleRequestRawVault = async () => {
+    if (!selected) return;
+    if (activeRaw) {
+      setRawRecord(null);
+      return;
+    }
+    setLoadingRaw(true);
+    setRawError(null);
+    try {
+      const data = await fetchOriginatorRawFields(selected.id);
+      setRawRecord({ incidentId: selected.id, data });
+      pushToast({
+        kind: 'warning',
+        title: 'Originator enclave decrypted',
+        description: `Verified session owns ${selected.id}; raw fields fetched over authenticated API.`,
+      });
+    } catch (err) {
+      const msg = err instanceof ApiError ? `HTTP ${err.status}: ${err.message}` : 'Enclave request failed.';
+      setRawError({ incidentId: selected.id, message: msg });
+      pushToast({
+        kind: 'error',
+        title: 'RBAC denied raw vault access',
+        description: msg,
+      });
+    } finally {
+      setLoadingRaw(false);
+    }
+  };
+
+  const handleDecryptEnvelope = async () => {
+    if (!selected) return;
+    setDecrypting(true);
+    setEnvelopeError(null);
+    try {
+      const data = await decryptMyEnvelope(selected.id);
+      setEnvelopeResult({ incidentId: selected.id, data });
+      pushToast({
+        kind: 'success',
+        title: 'ECDH envelope decrypted',
+        description: `Verified recipient key ${data.keyId} opened ${selected.id}.`,
+      });
+    } catch (err) {
+      const msg = err instanceof ApiError ? `HTTP ${err.status}: ${err.message}` : 'Envelope decryption failed.';
+      setEnvelopeError({ incidentId: selected.id, message: msg });
+      pushToast({
+        kind: 'error',
+        title: 'Envelope access denied',
+        description: msg,
+      });
+    } finally {
+      setDecrypting(false);
+    }
+  };
 
   const handleVerify = async (tamperTest = false) => {
     if (!selected) return;
     setVerifying(true);
     try {
-      const payload = tamperTest
-        ? `${canonicalFromIncident(selected)}::TAMPERED_BYTE`
-        : canonicalFromIncident(selected);
-      const res = await verifyCapsuleSignature(payload, selected.signature);
+      const res = await verifyIncidentLive(selected.id, tamperTest);
       setVerifyResult({
         incidentId: selected.id,
         tamperTest,
         valid: res.valid,
-        reason: tamperTest
-          ? res.valid
-            ? 'Unexpected pass'
-            : 'Tamper detection succeeded: altering 1 byte invalidated the cryptographic digest and ECDSA signature.'
-          : res.reason,
+        reason: res.reason,
         checkedAt: res.checkedAt,
       });
       pushToast({
@@ -143,9 +207,6 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
           : res.valid
             ? `Signature verified for ${selected.id}`
             : `Signature failed for ${selected.id}`,
-        description: tamperTest
-          ? 'Altered payload digest rejected without modifying stored capsule.'
-          : undefined,
       });
     } finally {
       setVerifying(false);
@@ -156,30 +217,22 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
     if (!selected) return;
     const payload = buildStructuredSummaryPayload(selected, component, orgs, state.incidents);
     const json = JSON.stringify(payload, null, 2);
-    const leakCheck = checkSummaryForLeakage(selected, json);
-    triggerFileDownload(
-      json,
-      `rakshamesh-${selected.id.toLowerCase()}-summary.json`,
-      'application/json',
-    );
-    recordExportAudit(selected.id, 'JSON', leakCheck.clean);
+    const leakCheck = checkSummaryForLeakage(selected, json, activeRaw?.fields ?? []);
+    triggerFileDownload(json, `rakshamesh-${selected.id.toLowerCase()}-summary.json`, 'application/json');
+    void recordExportAudit(selected.id, 'JSON', leakCheck.clean);
   };
 
   const handleExportMarkdown = () => {
     if (!selected) return;
     const md = buildMarkdownSummary(selected, component, orgs, state.incidents);
-    const leakCheck = checkSummaryForLeakage(selected, md);
-    triggerFileDownload(
-      md,
-      `rakshamesh-${selected.id.toLowerCase()}-summary.md`,
-      'text/markdown',
-    );
-    recordExportAudit(selected.id, 'Markdown', leakCheck.clean);
+    const leakCheck = checkSummaryForLeakage(selected, md, activeRaw?.fields ?? []);
+    triggerFileDownload(md, `rakshamesh-${selected.id.toLowerCase()}-summary.md`, 'text/markdown');
+    void recordExportAudit(selected.id, 'Markdown', leakCheck.clean);
   };
 
   const handlePrint = () => {
     if (!selected) return;
-    recordExportAudit(selected.id, 'Print', true);
+    void recordExportAudit(selected.id, 'Print', true);
     window.print();
   };
 
@@ -195,7 +248,7 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
             Incident Capsule Detail & Verification
           </h1>
           <p className="mt-1 text-sm text-[#a3b7cc]">
-            Switch the active organisation in the top bar to confirm originator-only fields stay sealed from partner suppliers and the Coordination Centre.
+            Raw fields stay encrypted in the server&apos;s <span className="font-mono text-teal-200">AES-256-GCM</span> enclave vault. Every authorised recipient receives their own <span className="font-mono text-sky-200">ECDH-P256</span> envelope.
           </p>
         </div>
 
@@ -280,11 +333,7 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
                 <button
                   key={inc.id}
                   type="button"
-                  onClick={() => {
-                    openIncident(inc.id);
-                    setVerifyResult(null);
-                    setViewRaw(false);
-                  }}
+                  onClick={() => openIncident(inc.id)}
                   className={`block w-full rounded-lg border p-3 text-left transition ${
                     isSelected
                       ? 'border-teal-400/70 bg-teal-500/12'
@@ -312,9 +361,7 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
             {filtered.length === 0 && (
               <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-[#2f455e] bg-[#0b131d] px-4 py-8 text-center">
                 <Search className="h-6 w-6 text-[#94a8bd]" />
-                <p className="mt-2 text-xs font-semibold text-[#f1f5f9]">
-                  No capsules match your filters
-                </p>
+                <p className="mt-2 text-xs font-semibold text-[#f1f5f9]">No capsules match your filters</p>
                 {hasActiveFilters && (
                   <button
                     type="button"
@@ -334,25 +381,21 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
         {selected ? (
           <div className="space-y-5 xl:col-span-8">
             <section className="print-card rounded-xl border border-[#25364a] bg-[#101925] p-5">
-              <div className="hidden print-only mb-3 border-b border-slate-300 pb-2 text-xs font-bold uppercase tracking-wider text-slate-700">
+              <div className="mb-3 hidden border-b border-slate-300 pb-2 text-xs font-bold uppercase tracking-wider text-slate-700 print-only">
                 RakshaMesh Redacted Incident Summary · {selected.tlp} · Synthetic Demo Data (Unclassified)
               </div>
 
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-sm font-bold text-teal-200">{selected.id}</span>
-                    <span className="rounded border border-amber-400/45 bg-amber-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-100">
-                      {selected.tlp}
-                    </span>
-                    <SeverityBadge severity={selected.severity} />
-                    <StatusBadge status={selected.status} />
-                    <SyncBadge syncState={selected.syncState} />
-                  </div>
-                  <h2 className="mt-2 text-lg font-bold text-[#f1f5f9]">{selected.title}</h2>
-                  <p className="mt-1.5 text-sm leading-relaxed text-[#cbd5e1]">{selected.summary}</p>
-                </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono text-sm font-bold text-teal-200">{selected.id}</span>
+                <span className="rounded border border-amber-400/45 bg-amber-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-100">
+                  {selected.tlp}
+                </span>
+                <SeverityBadge severity={selected.severity} />
+                <StatusBadge status={selected.status} />
+                <SyncBadge syncState={selected.syncState} />
               </div>
+              <h2 className="mt-2 text-lg font-bold text-[#f1f5f9]">{selected.title}</h2>
+              <p className="mt-1.5 text-sm leading-relaxed text-[#cbd5e1]">{selected.summary}</p>
 
               <div className="mt-4 grid gap-3 border-t border-[#213245] pt-4 sm:grid-cols-2 lg:grid-cols-4">
                 <div>
@@ -360,9 +403,7 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
                     Reporting Party
                   </div>
                   <div className="mt-0.5 text-xs font-medium text-[#f1f5f9]">
-                    {canViewInternal && originOrg
-                      ? `${originOrg.name} (Originator)`
-                      : selected.reporterAlias}
+                    {activeRaw ? `${activeRaw.originOrgName} (Enclave)` : selected.reporterAlias}
                   </div>
                 </div>
                 <div>
@@ -370,9 +411,7 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
                     Affected Asset
                   </div>
                   <div className="mt-0.5 font-mono text-xs text-teal-100">
-                    {canViewInternal && viewRaw
-                      ? selected.affectedAssetInternal
-                      : selected.affectedAssetAlias}
+                    {activeRaw ? activeRaw.affectedAssetInternal : selected.affectedAssetAlias}
                   </div>
                 </div>
                 <div>
@@ -403,9 +442,7 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
                     Status:
                     <select
                       value={selected.status}
-                      onChange={(e) =>
-                        updateIncidentStatus(selected.id, e.target.value as IncidentStatus)
-                      }
+                      onChange={(e) => void updateIncidentStatus(selected.id, e.target.value as IncidentStatus)}
                       className="rounded border border-[#304660] bg-[#0b131d] px-2 py-1 text-xs font-semibold text-[#f1f5f9]"
                     >
                       <option value="triage">Triage</option>
@@ -414,7 +451,6 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
                       <option value="resolved">Resolved</option>
                     </select>
                   </label>
-
                   <button
                     type="button"
                     onClick={() => openPlaybookForIncident(selected.id)}
@@ -424,31 +460,15 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
                     Playbook ({playbookProgress.completed}/{playbookProgress.total})
                   </button>
                 </div>
-
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={handleExportJson}
-                    className="inline-flex items-center gap-1 rounded border border-[#304660] bg-[#162333] px-2.5 py-1.5 text-[11px] font-semibold text-[#f1f5f9] hover:bg-[#1f3147]"
-                  >
-                    <Download className="h-3.5 w-3.5 text-teal-300" />
-                    Export JSON
+                  <button type="button" onClick={handleExportJson} className="inline-flex items-center gap-1 rounded border border-[#304660] bg-[#162333] px-2.5 py-1.5 text-[11px] font-semibold text-[#f1f5f9] hover:bg-[#1f3147]">
+                    <Download className="h-3.5 w-3.5 text-teal-300" /> Export JSON
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleExportMarkdown}
-                    className="inline-flex items-center gap-1 rounded border border-[#304660] bg-[#162333] px-2.5 py-1.5 text-[11px] font-semibold text-[#f1f5f9] hover:bg-[#1f3147]"
-                  >
-                    <FileText className="h-3.5 w-3.5 text-sky-300" />
-                    Markdown
+                  <button type="button" onClick={handleExportMarkdown} className="inline-flex items-center gap-1 rounded border border-[#304660] bg-[#162333] px-2.5 py-1.5 text-[11px] font-semibold text-[#f1f5f9] hover:bg-[#1f3147]">
+                    <FileText className="h-3.5 w-3.5 text-sky-300" /> Markdown
                   </button>
-                  <button
-                    type="button"
-                    onClick={handlePrint}
-                    className="inline-flex items-center gap-1 rounded border border-[#304660] bg-[#162333] px-2.5 py-1.5 text-[11px] font-semibold text-[#f1f5f9] hover:bg-[#1f3147]"
-                  >
-                    <Printer className="h-3.5 w-3.5 text-[#cbd5e1]" />
-                    Print
+                  <button type="button" onClick={handlePrint} className="inline-flex items-center gap-1 rounded border border-[#304660] bg-[#162333] px-2.5 py-1.5 text-[11px] font-semibold text-[#f1f5f9] hover:bg-[#1f3147]">
+                    <Printer className="h-3.5 w-3.5 text-[#cbd5e1]" /> Print
                   </button>
                 </div>
               </div>
@@ -466,22 +486,11 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
                     const org = getOrgById(orgs, w.supplierId);
                     const canAck = state.activeActor === w.supplierId || state.activeActor === 'cc-01';
                     return (
-                      <div
-                        key={w.supplierId}
-                        className="flex flex-col justify-between rounded-lg border border-orange-400/30 bg-[#0c141e]/90 p-3"
-                      >
+                      <div key={w.supplierId} className="flex flex-col justify-between rounded-lg border border-orange-400/30 bg-[#0c141e]/90 p-3">
                         <div>
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-bold text-[#f1f5f9]">
-                              {org.shortName} · {org.name}
-                            </span>
-                            <span
-                              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
-                                w.status === 'acknowledged'
-                                  ? 'bg-emerald-500/18 text-emerald-200'
-                                  : 'bg-orange-500/25 text-orange-100'
-                              }`}
-                            >
+                            <span className="text-xs font-bold text-[#f1f5f9]">{org.shortName} · {org.name}</span>
+                            <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${w.status === 'acknowledged' ? 'bg-emerald-500/18 text-emerald-200' : 'bg-orange-500/25 text-orange-100'}`}>
                               {w.status}
                             </span>
                           </div>
@@ -489,15 +498,9 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
                         </div>
                         <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-white/10 pt-2">
                           {w.status === 'acknowledged' ? (
-                            <span className="text-[11px] text-emerald-200">
-                              Acked {w.acknowledgedAt ? formatUtcTime(w.acknowledgedAt) : ''}
-                            </span>
+                            <span className="text-[11px] text-emerald-200">Acked {w.acknowledgedAt ? formatUtcTime(w.acknowledgedAt) : ''}</span>
                           ) : canAck ? (
-                            <button
-                              type="button"
-                              onClick={() => acknowledgeWarning(selected.id, w.supplierId as SupplierId)}
-                              className="rounded bg-orange-400 px-2.5 py-1 text-[11px] font-bold text-[#1c0c02] hover:bg-orange-300 no-print"
-                            >
+                            <button type="button" onClick={() => void acknowledgeWarning(selected.id, w.supplierId as SupplierId)} className="rounded bg-orange-400 px-2.5 py-1 text-[11px] font-bold text-[#1c0c02] hover:bg-orange-300 no-print">
                               Acknowledge as {org.shortName}
                             </button>
                           ) : (
@@ -511,13 +514,13 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
               </section>
             )}
 
-            {/* Redaction Status & Signature Status */}
+            {/* Redaction Vault & Signature / ECDH Panels */}
             <div className="grid gap-5 lg:grid-cols-2">
               <section className="print-card rounded-xl border border-[#25364a] bg-[#101925] p-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <EyeOff className="h-4 w-4 text-teal-300" />
-                    <h3 className="text-sm font-semibold text-[#f1f5f9]">Redaction Status</h3>
+                    <h3 className="text-sm font-semibold text-[#f1f5f9]">Enclave Vault & Redaction</h3>
                   </div>
                   <span className="rounded border border-teal-400/35 bg-teal-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-teal-100">
                     {selected.redactionStatus.policyName}
@@ -526,52 +529,54 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
 
                 <div className="mt-3 flex flex-wrap gap-2 text-[11px]">
                   <span className="inline-flex items-center gap-1 rounded bg-[#162435] px-2 py-1 text-emerald-200">
-                    <CheckCircle2 className="h-3.5 w-3.5" /> PII Removed
-                  </span>
-                  <span className="inline-flex items-center gap-1 rounded bg-[#162435] px-2 py-1 text-emerald-200">
-                    <CheckCircle2 className="h-3.5 w-3.5" /> Topology Masked
+                    <CheckCircle2 className="h-3.5 w-3.5" /> Vaulted AES-256-GCM
                   </span>
                   <span className="rounded bg-[#162435] px-2 py-1 font-mono text-teal-100">
                     {selected.redactionStatus.redactedFieldCount} fields scrubbed
                   </span>
                 </div>
 
-                <div className="mt-3 flex items-center justify-between gap-2 rounded-md border border-[#213245] bg-[#0b131d] px-3 py-2 text-[11px]">
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#213245] bg-[#0b131d] px-3 py-2 text-[11px]">
                   <span className="text-[#a3b7cc]">
-                    Viewing as: <strong className="text-[#f1f5f9]">{activeActorOrg.shortName}</strong>
+                    Session: <strong className="text-[#f1f5f9]">{activeActorOrg.shortName}</strong>
                   </span>
-                  {canViewInternal ? (
-                    <button
-                      type="button"
-                      onClick={() => setViewRaw((v) => !v)}
-                      className="inline-flex items-center gap-1 font-semibold text-amber-200 hover:text-amber-100 no-print"
-                    >
-                      {viewRaw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                      {viewRaw ? 'Show Redacted View' : 'Show Originator Raw View'}
-                    </button>
-                  ) : (
-                    <span className="inline-flex items-center gap-1 text-teal-200">
-                      <Lock className="h-3 w-3" /> Raw values sealed
-                    </span>
-                  )}
+                  <button
+                    type="button"
+                    disabled={loadingRaw}
+                    onClick={() => void handleRequestRawVault()}
+                    className="inline-flex items-center gap-1 font-semibold text-amber-200 hover:text-amber-100 disabled:opacity-50 no-print"
+                  >
+                    {activeRaw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                    {loadingRaw ? 'Requesting…' : activeRaw ? 'Hide Raw Enclave' : 'Request Raw Vault (API)'}
+                  </button>
                 </div>
 
+                {activeRawError && (
+                  <div role="alert" className="mt-2.5 flex items-start gap-2 rounded-md border border-red-400/45 bg-red-500/12 p-2.5 text-[11px] text-red-100">
+                    <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-300" />
+                    <span>{activeRawError}</span>
+                  </div>
+                )}
+
                 <ul className="mt-3 space-y-2">
-                  {selected.redactionStatus.fields.map((f) => (
-                    <li key={f.field} className="rounded-md border border-[#1f2f42] bg-[#0b131d] px-3 py-2 text-xs">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-medium text-[#f1f5f9]">{f.label}</span>
-                        <span className="text-[10px] text-[#94a8bd]">{f.reason}</span>
-                      </div>
-                      <div className="mt-1 font-mono text-[11px]">
-                        {canViewInternal && viewRaw ? (
-                          <span className="text-amber-200">{f.originalValue}</span>
-                        ) : (
-                          <span className="text-teal-200">{f.redactedValue}</span>
-                        )}
-                      </div>
-                    </li>
-                  ))}
+                  {selected.redactionStatus.fields.map((f) => {
+                    const rawMatch = activeRaw?.fields.find((rf) => rf.field === f.field);
+                    return (
+                      <li key={f.field} className="rounded-md border border-[#1f2f42] bg-[#0b131d] px-3 py-2 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-medium text-[#f1f5f9]">{f.label}</span>
+                          <span className="text-[10px] text-[#94a8bd]">{f.reason}</span>
+                        </div>
+                        <div className="mt-1 font-mono text-[11px]">
+                          {rawMatch ? (
+                            <span className="text-amber-200">{rawMatch.originalValue}</span>
+                          ) : (
+                            <span className="text-teal-200">{f.redactedValue}</span>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
                 </ul>
               </section>
 
@@ -579,10 +584,10 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <KeyRound className="h-4 w-4 text-sky-300" />
-                    <h3 className="text-sm font-semibold text-[#f1f5f9]">Signature Status</h3>
+                    <h3 className="text-sm font-semibold text-[#f1f5f9]">Signature & ECDH Envelope</h3>
                   </div>
                   <span className="inline-flex items-center gap-1 rounded border border-emerald-400/45 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase text-emerald-100">
-                    <ShieldCheck className="h-3 w-3" /> Signed & Verified
+                    <ShieldCheck className="h-3 w-3" /> Signed
                   </span>
                 </div>
 
@@ -596,44 +601,45 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
                     <dd className="font-mono text-sky-200">{selected.signature.keyId}</dd>
                   </div>
                   <div className="flex justify-between gap-3">
-                    <dt className="text-[#a3b7cc]">Signed At</dt>
-                    <dd className="font-mono text-[#f1f5f9]">
-                      {formatUtcTime(selected.signature.signedAt)}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between gap-3">
                     <dt className="text-[#a3b7cc]">Payload Digest</dt>
                     <dd className="font-mono text-teal-200" title={selected.signature.payloadDigest}>
                       {makeShortDigest(selected.signature.payloadDigest, 12, 8)}
                     </dd>
                   </div>
                   <div className="flex justify-between gap-3">
-                    <dt className="text-[#a3b7cc]">Signature</dt>
-                    <dd className="font-mono text-[#cbd5e1]" title={selected.signature.signatureValue}>
-                      {makeShortDigest(selected.signature.signatureValue, 12, 8)}
-                    </dd>
+                    <dt className="text-[#a3b7cc]">Envelope Scheme</dt>
+                    <dd className="font-mono text-[10px] text-[#dbe6f2]">ECDH-P256 / AES-256-GCM</dd>
                   </div>
                 </dl>
 
                 <div className="mt-3 flex flex-wrap gap-2 no-print">
-                  <button
-                    type="button"
-                    disabled={verifying}
-                    onClick={() => void handleVerify(false)}
-                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-sky-400/45 bg-sky-500/20 px-3 py-2 text-xs font-semibold text-sky-100 hover:bg-sky-500/30 disabled:opacity-50"
-                  >
+                  <button type="button" disabled={verifying} onClick={() => void handleVerify(false)} className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border border-sky-400/45 bg-sky-500/20 px-3 py-2 text-xs font-semibold text-sky-100 hover:bg-sky-500/30 disabled:opacity-50">
                     <ShieldCheck className="h-3.5 w-3.5" />
-                    {verifying ? 'Verifying…' : 'Verify Signature Live'}
+                    {verifying ? 'Verifying…' : 'Verify Signature'}
                   </button>
-                  <button
-                    type="button"
-                    disabled={verifying}
-                    onClick={() => void handleVerify(true)}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#304660] bg-[#162333] px-3 py-2 text-xs font-semibold text-[#dbe6f2] hover:bg-[#1f3147] disabled:opacity-50"
-                  >
-                    Test Tamper Detection
+                  <button type="button" disabled={verifying} onClick={() => void handleVerify(true)} className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#304660] bg-[#162333] px-3 py-2 text-xs font-semibold text-[#dbe6f2] hover:bg-[#1f3147] disabled:opacity-50">
+                    Tamper Test
+                  </button>
+                  <button type="button" disabled={decrypting} onClick={() => void handleDecryptEnvelope()} className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-teal-400/45 bg-teal-500/15 px-3 py-2 text-xs font-semibold text-teal-100 hover:bg-teal-500/25 disabled:opacity-50">
+                    <Unlock className="h-3.5 w-3.5" />
+                    {decrypting ? 'Decrypting ECDH envelope…' : `Decrypt My Envelope (${activeActorOrg.shortName})`}
                   </button>
                 </div>
+
+                {activeEnvelopeError && (
+                  <div role="alert" className="mt-2.5 flex items-start gap-2 rounded-md border border-red-400/45 bg-red-500/12 p-2.5 text-[11px] text-red-100">
+                    <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-300" />
+                    <span>{activeEnvelopeError}</span>
+                  </div>
+                )}
+
+                {activeEnvelope && (
+                  <div className="mt-2.5 rounded-lg border border-teal-400/40 bg-teal-500/10 p-3 text-[11px] text-teal-50">
+                    <div className="font-semibold">Decrypted Recipient Envelope ({activeEnvelope.recipientOrgId})</div>
+                    <div className="mt-1 font-mono text-[10px] text-teal-200">{activeEnvelope.scheme} · Key {activeEnvelope.keyId}</div>
+                    <p className="mt-1 text-[#e6edf3]">{activeEnvelope.payload.summary}</p>
+                  </div>
+                )}
 
                 {verifyResult && verifyResult.incidentId === selected.id && (
                   <div
@@ -653,11 +659,7 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
                     )}
                     <div>
                       <div className="font-semibold">
-                        {verifyResult.tamperTest
-                          ? 'Read-Only Tamper Simulation Result'
-                          : verifyResult.valid
-                            ? 'Cryptographic Verification Passed'
-                            : 'Verification Failed'}
+                        {verifyResult.tamperTest ? 'Tamper Detection Result' : verifyResult.valid ? 'Signature Verified' : 'Verification Failed'}
                       </div>
                       <p className="mt-0.5 leading-relaxed">{verifyResult.reason}</p>
                     </div>
@@ -665,6 +667,38 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
                 )}
               </section>
             </div>
+
+            {/* Statistical Anomaly Scoring Breakdown */}
+            {selected.anomalyAnalysis && (
+              <section className="print-card rounded-xl border border-[#25364a] bg-[#101925] p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Activity className="h-4 w-4 text-sky-300" />
+                    <h3 className="text-sm font-semibold text-[#f1f5f9]">
+                      Statistical Anomaly Analysis
+                    </h3>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-xs font-bold text-teal-200">
+                      {selected.anomalyAnalysis.score}/100
+                    </span>
+                    <SeverityBadge severity={selected.anomalyAnalysis.tier} />
+                  </div>
+                </div>
+                <p className="mt-1 text-[11px] text-[#a3b7cc]">{selected.anomalyAnalysis.model}</p>
+                <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {selected.anomalyAnalysis.contributions.map((c) => (
+                    <div key={c.feature} className="rounded-md border border-[#1f2f42] bg-[#0b131d] p-2.5 text-xs">
+                      <div className="font-medium text-[#f1f5f9]">{c.feature}</div>
+                      <div className="mt-1 flex items-center justify-between font-mono text-[11px] text-[#a3b7cc]">
+                        <span>obs {c.observed} vs {c.baseline}</span>
+                        <span className="font-bold text-sky-200">z={c.zScore} (+{c.contribution})</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
 
             {/* Indicators */}
             <section className="print-card rounded-xl border border-[#25364a] bg-[#101925] p-5">
@@ -687,12 +721,8 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
                   <tbody className="divide-y divide-[#1d2d40]">
                     {selected.indicators.map((ind) => (
                       <tr key={ind.id}>
-                        <td className="px-3 py-2.5 font-mono text-[11px] text-teal-200">
-                          {ind.type}
-                        </td>
-                        <td className="px-3 py-2.5 font-mono text-[11px] text-[#f1f5f9]">
-                          {ind.value}
-                        </td>
+                        <td className="px-3 py-2.5 font-mono text-[11px] text-teal-200">{ind.type}</td>
+                        <td className="px-3 py-2.5 font-mono text-[11px] text-[#f1f5f9]">{ind.value}</td>
                         <td className="px-3 py-2.5 uppercase text-[#dbe6f2]">{ind.confidence}</td>
                         <td className="px-3 py-2.5 text-[#c2d2e2]">{ind.note}</td>
                       </tr>
@@ -736,9 +766,7 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
                         </span>
                       </div>
                       <p className="mt-1 text-xs text-[#cbd5e1]">{ev.message}</p>
-                      {ev.detail && (
-                        <p className="mt-1 font-mono text-[11px] text-teal-200">{ev.detail}</p>
-                      )}
+                      {ev.detail && <p className="mt-1 font-mono text-[11px] text-teal-200">{ev.detail}</p>}
                     </div>
                   </li>
                 ))}
@@ -750,26 +778,13 @@ export const IncidentCapsulesScreen: React.FC<IncidentCapsulesScreenProps> = ({
             <ShieldAlert className="h-9 w-9 text-[#94a8bd]" />
             <h2 className="mt-3 text-base font-bold text-[#f1f5f9]">No capsule selected</h2>
             <p className="mt-1 max-w-sm text-xs text-[#a3b7cc]">
-              Adjust or clear your search/filter criteria to inspect available incident capsules, or submit a new suspicious event.
+              Adjust or clear your filter criteria to inspect available capsules.
             </p>
-            <div className="mt-4 flex flex-wrap justify-center gap-2">
-              {hasActiveFilters && (
-                <button
-                  type="button"
-                  onClick={clearFilters}
-                  className="rounded-md border border-[#304660] bg-[#162333] px-3.5 py-2 text-xs font-semibold text-[#f1f5f9] hover:bg-[#1f3147]"
-                >
-                  Clear Filters
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => onOpenSubmit()}
-                className="rounded-md bg-teal-500 px-3.5 py-2 text-xs font-bold text-[#041418] hover:bg-teal-400"
-              >
-                Submit Event
+            {hasActiveFilters && (
+              <button type="button" onClick={clearFilters} className="mt-4 rounded-md border border-[#304660] bg-[#162333] px-3.5 py-2 text-xs font-semibold text-[#f1f5f9] hover:bg-[#1f3147]">
+                Clear Filters
               </button>
-            </div>
+            )}
           </div>
         )}
       </div>

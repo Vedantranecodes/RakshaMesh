@@ -4,6 +4,7 @@ import {
   Copy,
   Cpu,
   ExternalLink,
+  FileUp,
   Hash,
   RotateCcw,
   Search,
@@ -11,6 +12,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { RiskScoreGauge, SeverityBadge, StatusBadge } from '../components/Badges';
+import { SbomImportModal } from '../components/SbomImportModal';
 import { useRakshaMesh } from '../state/store';
 import { computeComponentRisk, formatUtcTime, getOrgById } from '../utils/risk';
 
@@ -21,10 +23,11 @@ interface ComponentPassportsScreenProps {
 export const ComponentPassportsScreen: React.FC<ComponentPassportsScreenProps> = ({
   onOpenSubmit,
 }) => {
-  const { state, orgs, pushToast, openComponent, openIncident, setActiveScreen } = useRakshaMesh();
+  const { state, orgs, pushToast, openComponent, openIncident, setActiveScreen, importSbomDocument } = useRakshaMesh();
   const [query, setQuery] = useState('');
   const [kindFilter, setKindFilter] = useState<'all' | 'firmware' | 'software'>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [sbomOpen, setSbomOpen] = useState(false);
 
   const enriched = useMemo(
     () =>
@@ -94,14 +97,24 @@ export const ComponentPassportsScreen: React.FC<ComponentPassportsScreenProps> =
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => onOpenSubmit(selected?.cmp.id)}
-          className="inline-flex items-center gap-1.5 rounded-md bg-teal-500 px-3.5 py-2 text-xs font-bold text-[#041418] hover:bg-teal-400"
-        >
-          <ShieldAlert className="h-4 w-4" />
-          Report Event for Selected
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSbomOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-md border border-sky-400/45 bg-sky-500/18 px-3.5 py-2 text-xs font-semibold text-sky-100 hover:bg-sky-500/28"
+          >
+            <FileUp className="h-4 w-4" />
+            Import SBOM JSON
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenSubmit(selected?.cmp.id)}
+            className="inline-flex items-center gap-1.5 rounded-md bg-teal-500 px-3.5 py-2 text-xs font-bold text-[#041418] hover:bg-teal-400"
+          >
+            <ShieldAlert className="h-4 w-4" />
+            Report Event for Selected
+          </button>
+        </div>
       </div>
 
       <div className="grid gap-5 xl:grid-cols-12">
@@ -441,6 +454,12 @@ export const ComponentPassportsScreen: React.FC<ComponentPassportsScreenProps> =
           </div>
         )}
       </div>
+
+      <SbomImportModal
+        open={sbomOpen}
+        onClose={() => setSbomOpen(false)}
+        onImport={importSbomDocument}
+      />
     </div>
   );
 };

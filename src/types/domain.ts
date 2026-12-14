@@ -56,7 +56,7 @@ export interface ComponentPassport {
   sbomId: string;
   sha256: string;
   buildSignatureStatus: 'verified' | 'mismatch' | 'review';
-  baseRiskScore: number; // 0-100 baseline risk before live incident adjustments
+  baseRiskScore: number;
   patchAvailable: boolean;
   recommendedVersion?: string;
   description: string;
@@ -72,12 +72,66 @@ export interface Indicator {
   redacted: boolean;
 }
 
+/**
+ * Shared redacted field record — raw `originalValue` NEVER exists in the
+ * shared incident payload or browser localStorage. Originators fetch raw
+ * values from the server's AES-256-GCM enclave vault on demand.
+ */
 export interface RedactedFieldRecord {
   field: string;
   label: string;
   reason: string;
-  originalValue: string; // Synthetic demo data only; UI reveals solely under originator perspective
-  redactedValue: string; // Shared across B, C, and Coordination Centre
+  redactedValue: string;
+}
+
+export interface EnclaveRawRecord {
+  originOrgId: SupplierId;
+  originOrgName: string;
+  affectedAssetInternal: string;
+  fields: Array<{
+    field: string;
+    label: string;
+    originalValue: string;
+  }>;
+}
+
+export interface DecryptedEnvelopeResponse {
+  scheme: string;
+  recipientOrgId: OrgId;
+  keyId: string;
+  decryptedAt: string;
+  payload: {
+    capsuleId: string;
+    title: string;
+    componentId: string;
+    severity: Severity;
+    summary: string;
+    affectedAssetAlias: string;
+    indicators: Indicator[];
+    anomalyScore: number | null;
+  };
+}
+
+export interface AnomalyContribution {
+  feature: string;
+  observed: number;
+  baseline: string;
+  zScore: number;
+  contribution: number;
+}
+
+export interface AnomalyAnalysis {
+  model: string;
+  score: number;
+  tier: RiskTier;
+  evaluatedAt: string;
+  contributions: AnomalyContribution[];
+}
+
+export interface PrivacyFinding {
+  kind: 'codename' | 'person_name' | 'codeword' | 'numeric_id' | 'high_entropy';
+  sample: string;
+  message: string;
 }
 
 export interface SignatureMetadata {
@@ -141,15 +195,19 @@ export interface IncidentCapsule {
   originOrgId: SupplierId;
   reporterAlias: string;
   affectedAssetAlias: string;
-  affectedAssetInternal: string;
   detectedAt: string;
   updatedAt: string;
   syncState: SyncState;
+  anomalyAnalysis?: AnomalyAnalysis;
+  hasRecipientEnvelope?: boolean;
+  envelopeRecipients?: OrgId[];
+  envelopeScheme?: string;
   redactionStatus: {
     policyName: string;
     redactedFieldCount: number;
     piiRemoved: boolean;
     topologyMasked: boolean;
+    humanReviewed?: boolean;
     manifestHash: string;
     fields: RedactedFieldRecord[];
   };
@@ -184,10 +242,6 @@ export interface ActivityItem {
   componentId?: string;
 }
 
-/**
- * Only public key metadata is stored in React state / localStorage.
- * Private ECDSA signing keys stay non-extractable in memory for the session.
- */
 export interface SupplierKeyRecord {
   orgId: SupplierId;
   keyId: string;
@@ -196,8 +250,17 @@ export interface SupplierKeyRecord {
   publicKeyJwk?: JsonWebKey;
 }
 
+export interface SecurityPosture {
+  enclaveVaultEncryption: string;
+  recipientEnvelopes: string;
+  authModel: string;
+  cspPolicy: string;
+  databaseEngine: string;
+}
+
 export interface RakshaMeshState {
   version: number;
+  authenticated: boolean;
   activeActor: OrgId;
   activeScreen: ScreenId;
   selectedIncidentId: string;
@@ -206,6 +269,7 @@ export interface RakshaMeshState {
   isSyncing: boolean;
   simulateSyncFailure: boolean;
   lastSyncedAt: string;
+  orgs: Organisation[];
   incidents: IncidentCapsule[];
   components: ComponentPassport[];
   syncQueue: SyncQueueItem[];
@@ -213,6 +277,7 @@ export interface RakshaMeshState {
   keys: Record<SupplierId, SupplierKeyRecord>;
   exportCount: number;
   bannerDismissed: boolean;
+  securityPosture?: SecurityPosture;
 }
 
 export interface NewEventDraft {
@@ -230,4 +295,6 @@ export interface NewEventDraft {
   indicatorValue: string;
   indicatorType: Indicator['type'];
   indicatorNote: string;
+  customBlocklistText: string;
+  privacyReviewConfirmed: boolean;
 }

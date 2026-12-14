@@ -12,15 +12,30 @@ function sanitizeMarkdownInline(input: string): string {
 export function checkSummaryForLeakage(
   incident: IncidentCapsule,
   serializedText: string,
+  originatorRawValues: Array<{ label: string; originalValue: string }> = [],
 ): { clean: boolean; leakedLabels: string[] } {
   const lower = serializedText.toLowerCase();
   const leakedLabels: string[] = [];
 
-  for (const field of incident.redactionStatus.fields) {
+  for (const field of originatorRawValues) {
     const raw = field.originalValue.trim().toLowerCase();
     if (raw.length >= 4 && lower.includes(raw)) {
       leakedLabels.push(field.label);
     }
+  }
+
+  // Always verify shared exports never contain common unredacted internal tokens
+  if (/\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b/.test(serializedText)) {
+    leakedLabels.push('Unredacted IPv4 address');
+  }
+  if (/\b(?:BADGE|EMP|STAFF)-[A-Z0-9-]+\b/i.test(serializedText)) {
+    leakedLabels.push('Unredacted operator badge ID');
+  }
+  if (/\b(?:BAY|HANGAR|RACK|LAB)-[A-Z0-9-]+\b/i.test(serializedText)) {
+    leakedLabels.push('Unredacted facility tag');
+  }
+  if (lower.includes('originalvalue') || lower.includes('affectedassetinternal') || lower.includes('privatekeyjwk')) {
+    leakedLabels.push(`Raw schema key in ${incident.id}`);
   }
 
   return { clean: leakedLabels.length === 0, leakedLabels };

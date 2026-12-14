@@ -25,3 +25,10 @@ desktop.ini
 .env
 .env.*
 !.env.example
+
+# Local SQLite database & server master key (never commit!)
+data/
+*.db
+*.db-shm
+*.db-wal
+.server-key

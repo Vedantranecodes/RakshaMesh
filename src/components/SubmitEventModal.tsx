@@ -5,13 +5,16 @@ import {
   KeyRound,
   Lock,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   X,
 } from 'lucide-react';
 import { DEMO_SUPPLIER_A_PRESET } from '../data/seed';
 import { useRakshaMesh } from '../state/store';
 import type { Indicator, NewEventDraft, Severity, SupplierId } from '../types/domain';
+import { ApiError } from '../utils/api';
 import { redactFreeText } from '../utils/crypto';
+import { parseBlocklist, scanProseSensitivity } from '../utils/privacy';
 import { getOrgById } from '../utils/risk';
 
 interface SubmitEventModalProps {
@@ -49,6 +52,7 @@ export const SubmitEventModal: React.FC<SubmitEventModalProps> = ({
           ? state.activeActor
           : 'sup-a',
       componentId: defaultComponentId ?? DEMO_SUPPLIER_A_PRESET.componentId,
+      privacyReviewConfirmed: false,
     });
   }, [open, defaultComponentId, state.activeActor]);
 
@@ -68,10 +72,12 @@ export const SubmitEventModal: React.FC<SubmitEventModalProps> = ({
 
   const partnersToWarn = useMemo(
     () =>
-      selectedComponent.deployments
-        .map((d) => d.supplierId)
-        .filter((sid): sid is SupplierId => sid !== draft.originOrgId),
-    [selectedComponent, draft.originOrgId],
+      selectedComponent
+        ? selectedComponent.deployments
+            .map((d) => d.supplierId)
+            .filter((sid): sid is SupplierId => sid !== state.activeActor)
+        : [],
+    [selectedComponent, state.activeActor],
   );
 
   const extraSecrets = useMemo(
@@ -84,17 +90,33 @@ export const SubmitEventModal: React.FC<SubmitEventModalProps> = ({
     [draft.affectedAssetInternal, draft.internalHostIp, draft.operatorBadge, draft.facilityBay],
   );
 
+  const blocklist = useMemo(() => parseBlocklist(draft.customBlocklistText), [draft.customBlocklistText]);
+
+  const titlePreview = useMemo(
+    () => redactFreeText(draft.title, extraSecrets, blocklist),
+    [draft.title, extraSecrets, blocklist],
+  );
   const redactionPreview = useMemo(
-    () => redactFreeText(draft.summary, extraSecrets),
-    [draft.summary, extraSecrets],
+    () => redactFreeText(draft.summary, extraSecrets, blocklist),
+    [draft.summary, extraSecrets, blocklist],
+  );
+  const heuristicFindings = useMemo(
+    () => [
+      ...scanProseSensitivity(titlePreview.sanitized),
+      ...scanProseSensitivity(redactionPreview.sanitized),
+    ],
+    [titlePreview.sanitized, redactionPreview.sanitized],
   );
 
-  if (!open) return null;
+  if (!open || !selectedComponent) return null;
 
-  const suppliers = orgs.filter((o): o is typeof o & { id: SupplierId } => o.role === 'supplier');
+  const isCoordinator = state.activeActor === 'cc-01';
 
   const validate = (): boolean => {
     const next: Record<string, string> = {};
+    if (isCoordinator) {
+      next.form = 'Only authenticated Supplier sessions (A, B, or C) can submit incident capsules (RBAC). Switch session first.';
+    }
     if (draft.title.trim().length < 6) {
       next.title = 'Enter a descriptive event title (at least 6 characters).';
     }
@@ -103,6 +125,9 @@ export const SubmitEventModal: React.FC<SubmitEventModalProps> = ({
     }
     if (draft.indicatorValue.trim().length < 4) {
       next.indicatorValue = 'Provide a checksum, config drift, or telemetry indicator value.';
+    }
+    if (heuristicFindings.length > 0 && !draft.privacyReviewConfirmed) {
+      next.review = 'Confirm human privacy review of the flagged prose terms below before sharing.';
     }
     setErrors(next);
     return Object.keys(next).length === 0;
@@ -115,12 +140,18 @@ export const SubmitEventModal: React.FC<SubmitEventModalProps> = ({
     try {
       await submitSuspiciousEvent(draft);
       onClose();
-    } catch {
-      setErrors({ form: 'Unable to sign or save capsule locally. Check browser storage settings.' });
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setErrors({ form: err.message });
+      } else {
+        setErrors({ form: 'Unable to reach backend API to vault and sign capsule.' });
+      }
     } finally {
       setSubmitting(false);
     }
   };
+
+  const activeOrg = getOrgById(orgs, state.activeActor);
 
   return (
     <div
@@ -144,10 +175,10 @@ export const SubmitEventModal: React.FC<SubmitEventModalProps> = ({
             </div>
             <div>
               <h2 className="text-base font-semibold text-[#f1f5f9]">
-                Submit Suspicious Event → Redacted, Signed Capsule
+                Submit Suspicious Event → Vaulted, Signed & ECDH-Sealed Capsule
               </h2>
               <p className="text-xs text-[#a3b7cc]">
-                Defensive-only intake. Sensitive identifiers are scrubbed locally before ECDSA signing.
+                Authenticated as <strong className="text-teal-200">{activeOrg.shortName}</strong> · Server enforces allowlist redaction, heuristic prose gate, anomaly scoring & RBAC.
               </p>
             </div>
           </div>
@@ -168,12 +199,12 @@ export const SubmitEventModal: React.FC<SubmitEventModalProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-teal-400/35 bg-teal-500/10 px-3 py-2">
               <span className="inline-flex items-center gap-1.5 text-xs font-medium text-teal-100">
                 <Sparkles className="h-3.5 w-3.5 text-teal-300" />
-                Pre-loaded with Supplier A core demo scenario (AstraRTOS v4.2.1)
+                Pre-loaded AstraRTOS v4.2.1 defensive demo scenario
               </span>
               <button
                 type="button"
                 onClick={() => {
-                  setDraft({ ...DEMO_SUPPLIER_A_PRESET });
+                  setDraft({ ...DEMO_SUPPLIER_A_PRESET, originOrgId: state.activeActor === 'cc-01' ? 'sup-a' : state.activeActor });
                   setErrors({});
                 }}
                 className="text-[11px] font-semibold text-teal-200 underline hover:text-white"
@@ -183,28 +214,20 @@ export const SubmitEventModal: React.FC<SubmitEventModalProps> = ({
             </div>
 
             {errors.form && (
-              <div role="alert" className="rounded-md border border-red-400/45 bg-red-500/15 px-3 py-2 text-xs text-red-100">
+              <div role="alert" className="rounded-md border border-red-400/50 bg-red-500/15 px-3 py-2 text-xs text-red-100">
                 {errors.form}
               </div>
             )}
 
             <div className="grid gap-3 sm:grid-cols-2">
-              <label className="block">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#a3b7cc]">
-                  Reporting Supplier
-                </span>
-                <select
-                  value={draft.originOrgId}
-                  onChange={(e) => setDraft({ ...draft, originOrgId: e.target.value as SupplierId })}
-                  className="mt-1 w-full rounded-md border border-[#2c4057] bg-[#0b121b] px-3 py-2 text-sm text-[#f1f5f9] focus:border-teal-400"
-                >
-                  {suppliers.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.shortName} — {s.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <div className="rounded-md border border-[#2c4057] bg-[#0b121b] px-3 py-2">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-[#a3b7cc]">
+                  Authenticated Originator (RBAC)
+                </div>
+                <div className="mt-0.5 text-xs font-semibold text-[#f1f5f9]">
+                  {activeOrg.shortName} — {activeOrg.name}
+                </div>
+              </div>
 
               <label className="block">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-[#a3b7cc]">
@@ -267,13 +290,13 @@ export const SubmitEventModal: React.FC<SubmitEventModalProps> = ({
 
             <label className="block">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-[#a3b7cc]">
-                Summary * (IPv4/IPv6, hostnames, emails, tokens, badges & facility tags auto-redacted)
+                Summary * (Auto-redacts IPs, hosts, emails, tokens, badges & facility tags)
               </span>
               <textarea
                 rows={3}
                 value={draft.summary}
                 onChange={(e) => {
-                  setDraft({ ...draft, summary: e.target.value });
+                  setDraft({ ...draft, summary: e.target.value, privacyReviewConfirmed: false });
                   if (errors.summary) setErrors({ ...errors, summary: '' });
                 }}
                 aria-invalid={Boolean(errors.summary)}
@@ -288,10 +311,23 @@ export const SubmitEventModal: React.FC<SubmitEventModalProps> = ({
               )}
             </label>
 
+            <label className="block">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#a3b7cc]">
+                Custom Blocklist Words (Optional · comma-separated codenames or vendor terms)
+              </span>
+              <input
+                type="text"
+                value={draft.customBlocklistText}
+                onChange={(e) => setDraft({ ...draft, customBlocklistText: e.target.value })}
+                placeholder="e.g. Project Falcon, Garuda, internal-codename"
+                className="mt-1 w-full rounded-md border border-[#2c4057] bg-[#0b121b] px-3 py-1.5 text-xs text-[#f1f5f9] placeholder-[#8fa3b8]"
+              />
+            </label>
+
             <div className="rounded-lg border border-[#26384d] bg-[#121d2b] p-3">
               <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-amber-200">
                 <Lock className="h-3.5 w-3.5" />
-                Sensitive Local Fields (Originator-Only · Masked Before Sharing)
+                Enclave-Only Local Fields (Stored Encrypted in Server AES-256-GCM Vault)
               </div>
               <div className="grid gap-2.5 sm:grid-cols-2">
                 <label className="block">
@@ -400,44 +436,87 @@ export const SubmitEventModal: React.FC<SubmitEventModalProps> = ({
             </div>
           </div>
 
-          {/* Right Live Preview */}
+          {/* Right Live Preview & Heuristic Privacy Gate */}
           <div className="flex flex-col justify-between gap-4 border-t border-[#24364a] bg-[#0b121b] p-5 lg:col-span-5 lg:border-l lg:border-t-0">
             <div className="space-y-4">
               <div>
                 <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-teal-300">
                   <EyeOff className="h-4 w-4" />
-                  Live Redaction Preview (Shared Capsule)
+                  Hybrid Privacy Preview (RM-PRIV-STRICT v2.2)
                 </div>
-                <p className="mt-1 text-[11px] text-[#a3b7cc]">
-                  This sanitized summary is shared with peer suppliers and the Coordination Centre under{' '}
-                  <span className="font-mono text-teal-200">RM-PRIV-STRICT v2.1</span>.
-                </p>
                 <div className="mt-2 rounded-lg border border-teal-400/35 bg-[#111c29] p-3 text-xs leading-relaxed text-[#e6edf3]">
                   {redactionPreview.sanitized}
                 </div>
                 <div className="mt-2 flex flex-wrap gap-2 text-[11px]">
                   <span className="rounded bg-[#182738] px-2 py-0.5 font-mono text-teal-200">
-                    4 structured fields masked
+                    4 fields vaulted
                   </span>
                   <span className="rounded bg-[#182738] px-2 py-0.5 font-mono text-teal-200">
-                    {redactionPreview.replacements} inline token{redactionPreview.replacements === 1 ? '' : 's'} scrubbed
+                    {titlePreview.replacements + redactionPreview.replacements} inline scrubbed
                   </span>
                 </div>
+              </div>
+
+              {/* Heuristic Sensitivity Scanner + Human Review Gate */}
+              <div
+                className={`rounded-lg border p-3 ${
+                  heuristicFindings.length > 0
+                    ? 'border-amber-400/50 bg-amber-500/12'
+                    : 'border-emerald-400/35 bg-emerald-500/10'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#f1f5f9]">
+                  {heuristicFindings.length > 0 ? (
+                    <AlertTriangle className="h-4 w-4 text-amber-300" />
+                  ) : (
+                    <ShieldCheck className="h-4 w-4 text-emerald-300" />
+                  )}
+                  Heuristic Prose Scanner ({heuristicFindings.length} flagged)
+                </div>
+                {heuristicFindings.length === 0 ? (
+                  <p className="mt-1 text-[11px] text-emerald-100">
+                    No potential codenames, personal names, long numeric IDs, or high-entropy secrets detected in redacted prose.
+                  </p>
+                ) : (
+                  <div className="mt-2 space-y-2">
+                    <ul className="space-y-1 text-[11px] text-amber-100">
+                      {heuristicFindings.map((f, idx) => (
+                        <li key={`${f.kind}-${f.sample}-${idx}`} className="rounded bg-[#1d1609]/80 px-2 py-1">
+                          <strong className="font-mono">{f.sample}</strong> — {f.message}
+                        </li>
+                      ))}
+                    </ul>
+                    <label className="flex cursor-pointer items-start gap-2 rounded border border-amber-400/40 bg-[#0b131d]/75 p-2 text-[11px] text-amber-50">
+                      <input
+                        type="checkbox"
+                        checked={draft.privacyReviewConfirmed}
+                        onChange={(e) => {
+                          setDraft({ ...draft, privacyReviewConfirmed: e.target.checked });
+                          if (errors.review) setErrors({ ...errors, review: '' });
+                        }}
+                        className="mt-0.5 h-3.5 w-3.5 rounded accent-amber-400"
+                      />
+                      <span>
+                        I reviewed the flagged terms above and confirm they contain no classified codenames, personal data, or credentials.
+                      </span>
+                    </label>
+                    {errors.review && (
+                      <span role="alert" className="block text-[11px] font-semibold text-red-300">
+                        {errors.review}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="rounded-lg border border-[#24364a] bg-[#111c29] p-3">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-[#f1f5f9]">
                   <KeyRound className="h-4 w-4 text-sky-400" />
-                  Cryptographic Seal
+                  Server Signing & ECDH Envelopes
                 </div>
                 <p className="mt-1 text-[11px] text-[#a3b7cc]">
-                  Signed in-memory using non-extractable key{' '}
-                  <span className="font-mono text-sky-200">
-                    {state.keys[draft.originOrgId]?.keyId}
-                  </span>{' '}
-                  ({state.keys[draft.originOrgId]?.mode === 'webcrypto-ecdsa-p256'
-                    ? 'Web Crypto ECDSA P-256'
-                    : 'SHA-256 Seal'}). Private key never touches storage.
+                  Signed with <span className="font-mono text-sky-200">{activeOrg.keyId}</span> (ECDSA P-256) and sealed individually via{' '}
+                  <span className="font-mono text-teal-200">ECDH-P256 + AES-256-GCM</span> for authorised recipients.
                 </p>
               </div>
 
@@ -448,7 +527,7 @@ export const SubmitEventModal: React.FC<SubmitEventModalProps> = ({
                 </div>
                 {partnersToWarn.length === 0 ? (
                   <p className="mt-1 text-[11px] text-[#e6edf3]">
-                    No other supplier shares {selectedComponent.name}. Capsule logs at the Coordination Centre only.
+                    No other supplier shares {selectedComponent.name}. Capsule seals for Coordination Centre only.
                   </p>
                 ) : (
                   <ul className="mt-2 space-y-1.5">
@@ -456,10 +535,7 @@ export const SubmitEventModal: React.FC<SubmitEventModalProps> = ({
                       const org = getOrgById(orgs, pid);
                       const dep = selectedComponent.deployments.find((d) => d.supplierId === pid);
                       return (
-                        <li
-                          key={pid}
-                          className="flex items-center justify-between rounded bg-[#0c141e]/90 px-2.5 py-1.5 text-xs"
-                        >
+                        <li key={pid} className="flex items-center justify-between rounded bg-[#0c141e]/90 px-2.5 py-1.5 text-xs">
                           <span className="font-medium text-[#f1f5f9]">
                             {org.shortName} · {org.name}
                           </span>
@@ -472,12 +548,6 @@ export const SubmitEventModal: React.FC<SubmitEventModalProps> = ({
                   </ul>
                 )}
               </div>
-
-              {state.isOffline && (
-                <div className="rounded-lg border border-amber-400/45 bg-amber-500/10 p-3 text-[11px] text-amber-100">
-                  <strong>Offline mode active:</strong> This capsule will be signed immediately, persisted locally, and marked <strong>Pending Sync</strong> in the outbox.
-                </div>
-              )}
             </div>
 
             <div className="flex items-center justify-end gap-2 border-t border-[#24364a] pt-4">
@@ -485,7 +555,7 @@ export const SubmitEventModal: React.FC<SubmitEventModalProps> = ({
                 type="button"
                 disabled={submitting}
                 onClick={onClose}
-                className="rounded-md border border-[#304660] bg-[#162333] px-4 py-2 text-xs font-semibold text-[#dbe6f2] hover:bg-[#1f3146] disabled:opacity-45"
+                className="rounded-md border border-[#304660] bg-[#162333] px-4 py-2 text-xs font-semibold text-[#dbe6f2] hover:bg-[#1f3147] disabled:opacity-45"
               >
                 Cancel
               </button>
@@ -496,10 +566,10 @@ export const SubmitEventModal: React.FC<SubmitEventModalProps> = ({
               >
                 <ShieldAlert className="h-4 w-4" />
                 {submitting
-                  ? 'Redacting & Signing…'
+                  ? 'Vaulting & Sealing…'
                   : state.isOffline
                     ? 'Create & Queue Capsule'
-                    : 'Create Redacted Capsule'}
+                    : 'Create Sealed Capsule'}
               </button>
             </div>
           </div>

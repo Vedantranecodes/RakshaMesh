@@ -290,9 +290,7 @@ export const SyncQueueDrawer: React.FC<SyncQueueDrawerProps> = ({ open, onClose 
           </div>
 
           <div className="rounded-lg border border-[#24364a] bg-[#0c141e] p-3 text-[11px] leading-relaxed text-[#a3b7cc]">
-            <strong className="text-[#f1f5f9]">Key & Persistence Note:</strong> State is stored locally inside browser{' '}
-            <code className="rounded bg-[#1a283a] px-1 py-0.5 font-mono text-teal-200">localStorage</code>{' '}
-            with zero external API calls. Private ECDSA signing keys remain non-extractable in memory and are never saved to disk.
+            <strong className="text-[#f1f5f9]">Persistent Backend Store:</strong> Outbox items, incidents, and audit trails are stored in <code className="rounded bg-[#1a283a] px-1 py-0.5 font-mono text-teal-200">node:sqlite</code> (WAL mode). Raw originator fields stay encrypted at rest in the server&apos;s <strong className="text-[#f1f5f9]">AES-256-GCM</strong> enclave vault — zero raw fields or private keys are ever saved in browser <code className="rounded bg-[#1a283a] px-1 py-0.5 font-mono text-sky-200">localStorage</code>.
           </div>
         </div>
       </div>

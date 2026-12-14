@@ -11,7 +11,7 @@ import {
   Unplug,
   X,
 } from 'lucide-react';
-import { SeverityBadge, StatusBadge, SyncBadge } from '../components/Badges';
+import { MeterBar, SeverityBadge, StatusBadge, SyncBadge } from '../components/Badges';
 import { useRakshaMesh } from '../state/store';
 import type { PlaybookStageId } from '../types/domain';
 import {
@@ -192,10 +192,12 @@ export const ResponsePlaybookScreen: React.FC = () => {
           </div>
         </div>
 
-        <div className="mt-4 h-2.5 w-full overflow-hidden rounded-full bg-[#1a293a]">
-          <div
-            className="h-full rounded-full bg-gradient-to-r from-teal-500 to-sky-400 transition-all duration-500"
-            style={{ width: `${progress.percent}%` }}
+        <div className="mt-4">
+          <MeterBar
+            value={progress.percent}
+            fillHex="#2dd4bf"
+            heightClass="h-2.5"
+            label={`Playbook completion ${progress.percent}%`}
           />
         </div>
 

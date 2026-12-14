@@ -77,6 +77,10 @@ export const SyncBadge: React.FC<{ syncState: SyncState }> = ({ syncState }) => 
   </span>
 );
 
+/**
+ * Pure SVG gauge with zero inline CSS `style` attributes so strict
+ * `Content-Security-Policy: style-src 'self'` passes with no unsafe-inline.
+ */
 export const RiskScoreGauge: React.FC<{ score: number; tier: RiskTier; size?: number }> = ({
   score,
   tier,
@@ -85,7 +89,8 @@ export const RiskScoreGauge: React.FC<{ score: number; tier: RiskTier; size?: nu
   const stroke = 8;
   const r = (size - stroke) / 2;
   const c = 2 * Math.PI * r;
-  const offset = c - (Math.max(0, Math.min(100, score)) / 100) * c;
+  const bounded = Math.max(0, Math.min(100, score));
+  const offset = c - (bounded / 100) * c;
 
   const color =
     tier === 'critical'
@@ -96,22 +101,16 @@ export const RiskScoreGauge: React.FC<{ score: number; tier: RiskTier; size?: nu
           ? '#fbbf24'
           : '#34d399';
 
+  const sizeClass = size >= 92 ? 'h-24 w-24' : 'h-[82px] w-[82px]';
+
   return (
     <div
-      className="relative inline-flex items-center justify-center"
-      style={{ width: size, height: size }}
+      className={`relative inline-flex shrink-0 items-center justify-center ${sizeClass}`}
       role="img"
-      aria-label={`Risk score ${score} out of 100 (${tier})`}
+      aria-label={`Risk score ${bounded} out of 100 (${tier})`}
     >
       <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} className="-rotate-90" aria-hidden="true">
-        <circle
-          cx={size / 2}
-          cy={size / 2}
-          r={r}
-          fill="none"
-          stroke="#223244"
-          strokeWidth={stroke}
-        />
+        <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="#223244" strokeWidth={stroke} />
         <circle
           cx={size / 2}
           cy={size / 2}
@@ -122,15 +121,40 @@ export const RiskScoreGauge: React.FC<{ score: number; tier: RiskTier; size?: nu
           strokeLinecap="round"
           strokeDasharray={c}
           strokeDashoffset={offset}
-          className="transition-all duration-500 ease-out"
         />
       </svg>
       <div className="absolute inset-0 flex flex-col items-center justify-center leading-none">
-        <span className="font-mono text-2xl font-bold text-[#f1f5f9]">{score}</span>
+        <span className="font-mono text-2xl font-bold text-[#f1f5f9]">{bounded}</span>
         <span className="mt-1 text-[9px] font-semibold uppercase tracking-widest text-[#a3b7cc]">
           / 100
         </span>
       </div>
+    </div>
+  );
+};
+
+/**
+ * Pure SVG horizontal progress meter — zero inline `style` attributes for strict CSP.
+ */
+export const MeterBar: React.FC<{
+  value: number;
+  fillHex: string;
+  heightClass?: string;
+  label: string;
+}> = ({ value, fillHex, heightClass = 'h-2', label }) => {
+  const pct = Math.max(0, Math.min(100, value));
+  return (
+    <div
+      className={`w-full overflow-hidden rounded-full bg-[#1a293a] ${heightClass}`}
+      role="progressbar"
+      aria-valuenow={pct}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-label={label}
+    >
+      <svg viewBox="0 0 100 8" preserveAspectRatio="none" className="block h-full w-full" aria-hidden="true">
+        <rect x="0" y="0" width={pct} height="8" rx="4" ry="4" fill={fillHex} />
+      </svg>
     </div>
   );
 };

@@ -15,7 +15,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { RiskScoreGauge, SeverityBadge, StatusBadge, SyncBadge } from '../components/Badges';
+import { MeterBar, RiskScoreGauge, SeverityBadge, StatusBadge, SyncBadge } from '../components/Badges';
 import { useRakshaMesh } from '../state/store';
 import {
   computeComponentRisk,
@@ -380,39 +380,50 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         </button>
       </div>
 
-      {/* Sync Health Strip (explicitly surfaces Synchronised / Pending / Failed states) */}
-      <button
-        type="button"
-        onClick={onOpenSyncQueue}
-        className="flex w-full flex-wrap items-center justify-between gap-3 rounded-xl border border-[#25364a] bg-[#101925] px-4 py-3 text-left transition hover:border-teal-400/45"
-      >
-        <div className="flex flex-wrap items-center gap-3 text-xs">
-          <span className="font-semibold uppercase tracking-wider text-[#a3b7cc]">
-            Offline-First Sync State
+      {/* Sync Health & Hardened Security Strip */}
+      <div className="grid gap-3 xl:grid-cols-12">
+        <button
+          type="button"
+          onClick={onOpenSyncQueue}
+          className="flex w-full flex-wrap items-center justify-between gap-3 rounded-xl border border-[#25364a] bg-[#101925] px-4 py-3 text-left transition hover:border-teal-400/45 xl:col-span-7"
+        >
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <span className="font-semibold uppercase tracking-wider text-[#a3b7cc]">
+              Sync State
+            </span>
+            <span className="inline-flex items-center gap-1.5 rounded border border-teal-400/35 bg-teal-500/12 px-2 py-0.5 font-mono text-[11px] font-semibold text-teal-100">
+              <CheckCircle2 className="h-3.5 w-3.5 text-teal-300" />
+              {syncSummary.synced} Synced
+            </span>
+            <span className="inline-flex items-center gap-1.5 rounded border border-amber-400/40 bg-amber-500/12 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-100">
+              <Clock className="h-3.5 w-3.5 text-amber-300" />
+              {syncSummary.pending} Pending
+            </span>
+            <span
+              className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                syncSummary.failed > 0
+                  ? 'border-red-400/50 bg-red-500/18 text-red-100'
+                  : 'border-[#2c4057] bg-[#0b131d] text-[#a3b7cc]'
+              }`}
+            >
+              <AlertOctagon className={`h-3.5 w-3.5 ${syncSummary.failed > 0 ? 'text-red-300' : 'text-[#8ea3b8]'}`} />
+              {syncSummary.failed} Failed
+            </span>
+          </div>
+          <span className="text-xs font-semibold text-teal-200">
+            Outbox →
           </span>
-          <span className="inline-flex items-center gap-1.5 rounded border border-teal-400/35 bg-teal-500/12 px-2 py-0.5 font-mono text-[11px] font-semibold text-teal-100">
-            <CheckCircle2 className="h-3.5 w-3.5 text-teal-300" />
-            {syncSummary.synced} Synchronised
-          </span>
-          <span className="inline-flex items-center gap-1.5 rounded border border-amber-400/40 bg-amber-500/12 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-100">
-            <Clock className="h-3.5 w-3.5 text-amber-300" />
-            {syncSummary.pending} Pending
-          </span>
-          <span
-            className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11px] font-semibold ${
-              syncSummary.failed > 0
-                ? 'border-red-400/50 bg-red-500/18 text-red-100'
-                : 'border-[#2c4057] bg-[#0b131d] text-[#a3b7cc]'
-            }`}
-          >
-            <AlertOctagon className={`h-3.5 w-3.5 ${syncSummary.failed > 0 ? 'text-red-300' : 'text-[#8ea3b8]'}`} />
-            {syncSummary.failed} Failed
-          </span>
+        </button>
+
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-emerald-400/30 bg-emerald-500/8 px-4 py-3 text-[11px] text-emerald-100 xl:col-span-5">
+          <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-300" />
+          <span className="font-semibold">Hardened:</span>
+          <span className="rounded bg-[#0d1d1c] px-1.5 py-0.5 font-mono">AES-256-GCM Vault</span>
+          <span className="rounded bg-[#0d1d1c] px-1.5 py-0.5 font-mono">ECDH Envelopes</span>
+          <span className="rounded bg-[#0d1d1c] px-1.5 py-0.5 font-mono">Strict CSP</span>
+          <span className="rounded bg-[#0d1d1c] px-1.5 py-0.5 font-mono">SQLite RBAC</span>
         </div>
-        <span className="text-xs font-semibold text-teal-200">
-          Open Sync Outbox →
-        </span>
-      </button>
+      </div>
 
       {/* Main Content Grid */}
       <div className="grid gap-5 xl:grid-cols-12">
@@ -436,14 +447,14 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
             <div className="mt-4 space-y-3">
               {componentRisks.map(({ cmp, risk }) => {
-                const barColor =
+                const fillHex =
                   risk.tier === 'critical'
-                    ? 'bg-red-400'
+                    ? '#f87171'
                     : risk.tier === 'high'
-                      ? 'bg-orange-400'
+                      ? '#fb923c'
                       : risk.tier === 'moderate'
-                        ? 'bg-amber-300'
-                        : 'bg-emerald-400';
+                        ? '#fcd34d'
+                        : '#34d399';
 
                 return (
                   <button
@@ -472,11 +483,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                         <SeverityBadge severity={risk.tier} />
                       </div>
                     </div>
-                    <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[#1a293a]">
-                      <div
-                        className={`h-full rounded-full transition-all duration-500 ${barColor}`}
-                        style={{ width: `${risk.score}%` }}
-                      />
+                    <div className="mt-2">
+                      <MeterBar value={risk.score} fillHex={fillHex} label={`${cmp.name} risk ${risk.score} out of 100`} />
                     </div>
                   </button>
                 );
