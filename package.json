@@ -4,6 +4,9 @@
   "version": "2.0.0",
   "type": "module",
   "description": "Offline-first, privacy-preserving cyber-resilience and defence supply-chain risk platform (with hardened Node + SQLite backend)",
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "scripts": {
     "dev": "vite",
     "server": "node server/index.mjs",

@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: rakshamesh
+    runtime: docker
+    plan: free
+    region: singapore
+    autoDeploy: true
+    healthCheckPath: /api/live
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: RAKSHAMESH_MASTER_KEY
+        generateValue: true

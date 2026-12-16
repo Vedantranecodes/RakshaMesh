@@ -45,8 +45,14 @@ export function createRakshaMeshServer(options = {}) {
   const loginAttempts = new Map(); // ip -> { count, windowStart }
   const isHttps = Boolean(options.isHttps);
 
-  function json(res, status, body, extraHeaders = {}) {
-    applySecurityHeaders(res, isHttps);
+  function isRequestHttps(req) {
+    if (isHttps) return true;
+    const xfProto = String(req?.headers?.['x-forwarded-proto'] ?? '').split(',')[0].trim().toLowerCase();
+    return xfProto === 'https';
+  }
+
+  function json(res, status, body, extraHeaders = {}, reqIsHttps = isHttps) {
+    applySecurityHeaders(res, reqIsHttps);
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', ...extraHeaders });
     res.end(JSON.stringify(body));
   }
@@ -197,7 +203,7 @@ export function createRakshaMeshServer(options = {}) {
       filePath = path.join(DIST_DIR, 'index.html');
     }
     const ext = path.extname(filePath).toLowerCase();
-    applySecurityHeaders(res, isHttps);
+    applySecurityHeaders(res, isRequestHttps(req));
     res.setHeader('Content-Type', MIME[ext] || 'application/octet-stream');
     if (ext === '.html') {
       res.setHeader('Cache-Control', 'no-cache');
@@ -208,7 +214,13 @@ export function createRakshaMeshServer(options = {}) {
   }
 
   async function handleApi(req, res, pathname, method) {
-    // Public health endpoint
+    const reqIsHttps = isRequestHttps(req);
+    // Dedicated container liveness check (stays 200 even when relay outage is simulated)
+    if (pathname === '/api/live' && method === 'GET') {
+      return json(res, 200, { status: 'alive', timestamp: new Date().toISOString() }, {}, reqIsHttps);
+    }
+
+    // Public relay health endpoint (reflects simulated outage for demo purposes)
     if (pathname === '/api/health' && method === 'GET') {
       const outage = getMeta('simulateOutage', 'false') === 'true';
       return json(res, outage ? 503 : 200, {
@@ -216,7 +228,7 @@ export function createRakshaMeshServer(options = {}) {
         relayOutageSimulated: outage,
         engine: 'node:sqlite + node:crypto',
         timestamp: new Date().toISOString(),
-      });
+      }, {}, reqIsHttps);
     }
 
     // Public list of demo org identities (no secrets) so Sign-In modal can render options
@@ -265,9 +277,9 @@ export function createRakshaMeshServer(options = {}) {
         now.toISOString(),
         exp.toISOString(),
       );
-      const cookie = `${SESSION_COOKIE}=${encodeURIComponent(rawToken)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${isHttps ? '; Secure' : ''}`;
+      const cookie = `${SESSION_COOKIE}=${encodeURIComponent(rawToken)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${reqIsHttps ? '; Secure' : ''}`;
       const org = getOrg(orgId);
-      return json(res, 200, { user: org, state: buildBootstrapState(org) }, { 'Set-Cookie': cookie });
+      return json(res, 200, { user: org, state: buildBootstrapState(org) }, { 'Set-Cookie': cookie }, reqIsHttps);
     }
 
     if (pathname === '/api/auth/logout' && method === 'POST') {
@@ -275,8 +287,8 @@ export function createRakshaMeshServer(options = {}) {
       if (session) {
         db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(session.tokenHash);
       }
-      const clearCookie = `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`;
-      return json(res, 200, { ok: true }, { 'Set-Cookie': clearCookie });
+      const clearCookie = `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${reqIsHttps ? '; Secure' : ''}`;
+      return json(res, 200, { ok: true }, { 'Set-Cookie': clearCookie }, reqIsHttps);
     }
 
     // All remaining /api/* routes REQUIRE a verified server session cookie
@@ -832,8 +844,8 @@ export function createRakshaMeshServer(options = {}) {
         now.toISOString(),
         new Date(now.getTime() + SESSION_TTL_MS).toISOString(),
       );
-      const cookie = `${SESSION_COOKIE}=${encodeURIComponent(rawToken)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${isHttps ? '; Secure' : ''}`;
-      return json(res, 200, buildBootstrapState(activeOrg), { 'Set-Cookie': cookie });
+      const cookie = `${SESSION_COOKIE}=${encodeURIComponent(rawToken)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${reqIsHttps ? '; Secure' : ''}`;
+      return json(res, 200, buildBootstrapState(activeOrg), { 'Set-Cookie': cookie }, reqIsHttps);
     }
 
     return json(res, 404, { error: `Unknown API route: ${method} ${pathname}` });
@@ -856,12 +868,18 @@ export function createRakshaMeshServer(options = {}) {
   return { server, ctx, DEMO_PASSWORDS };
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const host = process.env.HOST || '127.0.0.1';
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const host = process.env.HOST || (process.env.PORT ? '0.0.0.0' : '127.0.0.1');
   const port = Number(process.env.PORT || 4173);
   const { server } = createRakshaMeshServer();
   server.listen(port, host, () => {
     console.log(`RakshaMesh hardened server listening at http://${host}:${port}`);
     console.log('Security: Strict CSP (no unsafe-inline) | AES-256-GCM enclave vault | ECDH-P256 envelopes | SQLite RBAC');
   });
+  const shutdown = () => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }

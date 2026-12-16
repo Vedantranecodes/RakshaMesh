@@ -76,6 +76,18 @@ npm audit
 
 ---
 
+## Deploy on Render (Free HTTPS Link)
+
+This repository includes [Dockerfile](Dockerfile) (`node:24-slim`), [.dockerignore](.dockerignore), and [render.yaml](render.yaml) (Render Blueprint) pre-configured with `HOST=0.0.0.0`, an auto-generated `RAKSHAMESH_MASTER_KEY`, reverse-proxy HTTPS (`Secure` cookies + `HSTS`), and `/api/live` container health checks (so simulating an HTTP `503` relay outage won't restart the container).
+
+1. Sign in at [https://dashboard.render.com](https://dashboard.render.com) and connect your GitHub account.
+2. Click **New + → Blueprint**, select **`Vedantranecodes/RakshaMesh`**, and click **Apply**.
+3. Wait ~2–3 minutes for the Docker build to finish, then open the `https://rakshamesh.onrender.com` URL Render assigns.
+
+> **Free-tier note:** Render's free plan sleeps after idle periods (~30–60s cold start) and uses ephemeral storage, so SQLite cleanly re-seeds demo data on restart/redeploy. To persist submitted capsules across restarts, upgrade to a paid plan and mount a Persistent Disk at `/app/data`.
+
+---
+
 ## Five-Minute Hackathon Demo Script
 
 1. **Sign In & Posture (0:00–1:00):** Open `http://127.0.0.1:4173/` and sign in as **Coord Centre (`NDCCC`)**. Highlight the `Hardened` badge strip, risk gauge, **3 suppliers**, **7 components**, **4 capsules**, and **Sync State** counters (`Synced`, `Pending`, `Failed`).

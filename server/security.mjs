@@ -33,8 +33,14 @@ export function applySecurityHeaders(res, isHttps = false) {
 }
 
 export function loadOrCreateMasterKey(dataDir = DATA_DIR) {
-  if (process.env.RAKSHAMESH_MASTER_KEY && /^[0-9a-f]{64}$/i.test(process.env.RAKSHAMESH_MASTER_KEY)) {
-    return Buffer.from(process.env.RAKSHAMESH_MASTER_KEY, 'hex');
+  const envKey = process.env.RAKSHAMESH_MASTER_KEY?.trim();
+  if (envKey) {
+    if (/^[0-9a-f]{64}$/i.test(envKey)) {
+      return Buffer.from(envKey, 'hex');
+    }
+    if (envKey.length >= 16) {
+      return crypto.createHash('sha256').update(envKey, 'utf8').digest();
+    }
   }
   const keyPath = dataDir === DATA_DIR ? KEY_FILE : path.join(dataDir, '.server-key');
   fs.mkdirSync(dataDir, { recursive: true });
